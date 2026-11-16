@@ -73,6 +73,91 @@ For BC, train on successful data only. For mixed-outcome BPPO, use the
 and set its paths and episode count for the selected dataset. See the
 [BPPO guide](../../kuavo_model/rl100_bridge/dp_nodepth/bppo/README.md) for
 training and the learned terminal classifier's limitations.
+
+## Preserve and merge BPPO metadata
+
+The following path preserves per-episode labels and source verification in a
+sidecar so metadata merging and training do not have to read the raw bags.
+Run it only after conversion and mapping, while the source bags and collection
+metadata are still available:
+
+```bash
+python kuavo_data/flywheel/bppo_metadata.py \
+  --repo-root /path/to/LeTools-Learning \
+  --dataset-root /path/to/flywheel/lerobot \
+  --mapping /path/to/episode_mapping.csv \
+  --conversion-log /path/to/conversion.log \
+  --sources /path/to/sources.csv \
+  --timeout-as-terminal \
+  --output /path/to/new/flywheel_bppo_metadata
+
+python kuavo_data/flywheel/bppo_metadata.py \
+  --repo-root /path/to/LeTools-Learning \
+  --dataset-root /path/to/expert/lerobot \
+  --expert-success \
+  --output /path/to/new/expert_bppo_metadata
+```
+
+The first command explicitly treats reviewed, valid timeouts as zero-reward
+fixed-horizon terminals. Omit `--timeout-as-terminal` to preserve them as
+truncations excluded from the current training annotations. `--expert-success`
+asserts that all selected expert episodes are known successes; it does not
+verify the task outcome. Review flywheel successes independently as well.
+
+For BC, select independently verified success episode indices and use the
+installed LeRobot `split_dataset` to create a new success-only dataset. For
+example, replace `VERIFIED_SUCCESS_INDICES` with the reviewed indices from
+`metadata.json` (its outcome field alone is not independent success review):
+
+```python
+from collections import Counter
+from pathlib import Path
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.dataset_tools import split_dataset
+from kuavo_data.flywheel.bppo_metadata import dataset_episodes
+
+source = Path('/path/to/flywheel/lerobot')
+output = Path('/path/to/new/bc_subsets')
+VERIFIED_SUCCESS_INDICES = [0, 1]  # Replace with reviewed episode indices.
+dataset = LeRobotDataset(repo_id='local/flywheel', root=source, video_backend='pyav')
+success = split_dataset(dataset, {'success': VERIFIED_SUCCESS_INDICES}, output_dir=output)['success']
+_, source_episodes = dataset_episodes(source)
+_, selected = dataset_episodes(success.root)
+assert Counter(selected[i]['state_action_sha256'] for i in selected) == Counter(
+    source_episodes[i]['state_action_sha256'] for i in VERIFIED_SUCCESS_INDICES
+)
+print('Success-only subset:', success.root)
+# Reopen with the verified video backend before reading subset frames.
+success_reader = LeRobotDataset(repo_id='local/flywheel_success', root=success.root, video_backend='pyav')
+print('First subset sample keys:', list(success_reader[0]))
+```
+
+Before training BC, also decode and review the subset videos and verify episode
+mapping and success labels; state/action fingerprints do not verify video.
+Merge verified expert successes and this subset using the existing LeTools
+merge function. For BPPO, separately merge expert successes and all valid
+selected flywheel successes and timeouts. The existing merge does not filter
+episodes by outcome. Exclude invalid and interrupted recordings from both
+datasets. After merging the BPPO datasets, merge their sidecars using the same
+source datasets:
+
+```bash
+python kuavo_data/flywheel/merge_bppo_metadata.py \
+  --source /path/to/expert/lerobot /path/to/expert_bppo_metadata/metadata.json \
+  --source /path/to/flywheel/lerobot /path/to/flywheel_bppo_metadata/metadata.json \
+  --merged-dataset-root /path/to/merged_bppo/lerobot \
+  --output /path/to/new/merged_bppo_metadata
+```
+
+Set `paths.terminal_annotations` to the resulting `reward_annotations.csv`
+and set `task.excluded_episode_indices` to the indices in the adjacent
+exclusions audit. The merge checks frame/state/action identities and rewrites
+indices. It does not verify video content, action alignment, or task success.
+Keep the LeRobot data, sidecar and audit together. Do not delete raw bags until
+the intended subset's video, alignment, outcomes and training use have all been
+verified; the sidecar does not archive every bag topic or invent online PPO
+log-probabilities and value estimates.
+
 ## Training boundaries
 
 The flywheel template sets `data.boundary_mode: full_chunk`: for the validated
