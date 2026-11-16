@@ -163,6 +163,11 @@ def _configure_runtime(cfg) -> Path:
 
 
 def _make_dataset(cfg, policy: LeToolsDPPolicyAdapter):
+    boundary_mode = str(OmegaConf.select(cfg, "data.boundary_mode", default="legacy"))
+    if boundary_mode not in {"legacy", "full_chunk"}:
+        raise ValueError("Training boundary_mode must be 'legacy' or 'full_chunk'")
+    if boundary_mode == "full_chunk" and (policy.n_obs_steps != 2 or policy.n_action_steps != 8):
+        raise ValueError("full_chunk is validated only for 2 observations and 8 action steps")
     dataset = LeRobotDPNoDepthTransitionDataset(
         dataset_root=cfg.paths.dataset_root,
         dataset_repo_id=cfg.data.dataset_repo_id,
@@ -170,7 +175,13 @@ def _make_dataset(cfg, policy: LeToolsDPPolicyAdapter):
         excluded_episode_indices=list(cfg.task.excluded_episode_indices),
         gamma=float(cfg.training.gamma),
         video_backend=cfg.data.video_backend,
+        boundary_mode=boundary_mode,
     )
+    if boundary_mode == "full_chunk":
+        too_short = [ep for ep in dataset.eligible_episode_indices
+                     if dataset.task.terminal_frame(ep) < 7]
+        if too_short:
+            raise ValueError(f"Episodes too short for a full action chunk: {too_short}")
     dataset.set_normalizer(deepcopy(policy.normalizer).cpu())
     return dataset
 
@@ -195,6 +206,7 @@ def _check_only(cfg) -> None:
     )
 
     print("Preflight passed: LeRobot sample, LeTools DP, Critic, Dynamics, BPPO")
+    print(f"Boundary mode: {dataset.boundary_mode}")
     print(
         {
             "obs": tuple(sample["obs"]["agent_pos"].shape),

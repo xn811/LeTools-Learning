@@ -135,6 +135,28 @@ class EnsembleDynamics_batch(BaseDynamics):
             tensor = tensor[..., 0]
         return tensor
 
+    def _valid_target_mask(self, targets, next_obs_padding_mask):
+        """Map per-observation padding to flattened state targets, keeping reward valid."""
+        if not getattr(self.cfg, "mask_next_obs_padding", False):
+            return None
+        if self.prediction_mode != "full" or not self.predict_r or self.n_obs_steps != 2:
+            raise ValueError("Masked targets require full prediction, reward, and two observations")
+        if next_obs_padding_mask is None:
+            raise ValueError("full_chunk dynamics requires next_obs_padding_mask")
+        padding = torch.as_tensor(next_obs_padding_mask, device=targets.device, dtype=torch.bool)
+        state_width = targets.shape[-1] - 1
+        if targets.ndim != 2 or padding.shape != (targets.shape[0], self.n_obs_steps) or state_width <= 0 or state_width % self.n_obs_steps:
+            raise ValueError("Next observation padding mask does not match state targets")
+        state_valid = (~padding).repeat_interleave(state_width // self.n_obs_steps, dim=1)
+        reward_valid = torch.ones((targets.shape[0], 1), device=targets.device, dtype=torch.bool)
+        return torch.cat((state_valid, reward_valid), dim=1)
+
+    @staticmethod
+    def _masked_target_mean(values, valid_mask):
+        """Average valid output dimensions per sample, then average samples."""
+        mask = valid_mask.unsqueeze(0).to(dtype=values.dtype)
+        return ((values * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1)).mean(dim=-1)
+
     def _discounted_chunk_rewards(
         self,
         reward_chunk: torch.Tensor,
@@ -301,6 +323,7 @@ class EnsembleDynamics_batch(BaseDynamics):
         std = np.sqrt(np.exp(logvar))
         # Handle DDP wrapper for method calls.
         model = self.model.module if hasattr(self.model, 'module') else self.model
+
         if self.rollout_mode == "elite_mean":
             elite_indices = model.elites.detach().cpu().numpy().astype(np.int64)
             samples = mean[elite_indices].mean(axis=0).astype(np.float32)
@@ -670,6 +693,9 @@ class EnsembleDynamics_batch(BaseDynamics):
         self.model.train()
         model = self.model.module if hasattr(self.model, 'module') else self.model
 
+        if getattr(self.cfg, "mask_next_obs_padding", False) and (self.use_conv_action_embed or hasattr(model, 'compute_loss')):
+            raise ValueError("Masked full_chunk dynamics currently supports only the MLP ensemble")
+
         if self.use_conv_action_embed and not hasattr(model, 'compute_loss'):
             # Conv AE path: use forward_train() so all params (encoder, decoder, backbone)
             # are used inside a single DDP-compatible forward pass.
@@ -720,8 +746,13 @@ class EnsembleDynamics_batch(BaseDynamics):
             mean, logvar = self.model(inputs_batch)
             inv_var = torch.exp(-logvar)
             # Average over batch and dim, sum over ensembles
-            mse_loss_inv = (torch.pow(mean - targets_batch, 2) * inv_var).mean(dim=(1, 2))
-            var_loss = logvar.mean(dim=(1, 2))
+            valid_mask = self._valid_target_mask(targets_batch, batch.get("next_obs_padding_mask"))
+            if valid_mask is None:
+                mse_loss_inv = (torch.pow(mean - targets_batch, 2) * inv_var).mean(dim=(1, 2))
+                var_loss = logvar.mean(dim=(1, 2))
+            else:
+                mse_loss_inv = self._masked_target_mean(torch.pow(mean - targets_batch, 2) * inv_var, valid_mask)
+                var_loss = self._masked_target_mean(logvar, valid_mask)
             loss = mse_loss_inv.sum() + var_loss.sum()
             loss = loss + model.get_decay_loss()
             loss = loss + logvar_loss_coef * model.max_logvar.sum() - logvar_loss_coef * model.min_logvar.sum()
@@ -877,7 +908,7 @@ class EnsembleDynamics_batch(BaseDynamics):
         return val_loss
 
     @torch.no_grad()
-    def validate_with_reward_metrics(self, inputs, targets):
+    def validate_with_reward_metrics(self, inputs, targets, next_obs_padding_mask=None):
         """Return ensemble validation loss plus non-diluted reward metrics."""
         self.model.eval()
         model = self.model.module if hasattr(self.model, 'module') else self.model
@@ -885,7 +916,11 @@ class EnsembleDynamics_batch(BaseDynamics):
         targets = torch.as_tensor(targets, device=device, dtype=torch.float32)
         mean, _ = self.model(inputs)
         squared_error = (mean - targets) ** 2
-        val_loss = list(squared_error.mean(dim=(1, 2)).cpu().numpy())
+        valid_mask = self._valid_target_mask(targets, next_obs_padding_mask)
+        if valid_mask is None:
+            val_loss = list(squared_error.mean(dim=(1, 2)).cpu().numpy())
+        else:
+            val_loss = list(self._masked_target_mean(squared_error, valid_mask).cpu().numpy())
 
         reward_target = targets[..., -1]
         reward_prediction = mean[..., -1]

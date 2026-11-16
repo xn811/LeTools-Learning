@@ -97,6 +97,11 @@ class OfflineBPPODPNoDepthWorkspace:
 
     def _make_dataset_and_loaders(self, policy: LeToolsDPPolicyAdapter):
         cfg = self.cfg
+        boundary_mode = str(OmegaConf.select(cfg, "data.boundary_mode", default="legacy"))
+        if boundary_mode not in {"legacy", "full_chunk"}:
+            raise ValueError("Training boundary_mode must be 'legacy' or 'full_chunk'")
+        if boundary_mode == "full_chunk" and (policy.n_obs_steps != 2 or policy.n_action_steps != 8):
+            raise ValueError("full_chunk is validated only for 2 observations and 8 action steps")
         dataset = LeRobotDPNoDepthTransitionDataset(
             dataset_root=cfg.paths.dataset_root,
             dataset_repo_id=cfg.data.dataset_repo_id,
@@ -104,7 +109,13 @@ class OfflineBPPODPNoDepthWorkspace:
             gamma=cfg.training.gamma,
             excluded_episode_indices=list(cfg.task.excluded_episode_indices),
             video_backend=cfg.data.video_backend,
+            boundary_mode=boundary_mode,
         )
+        if boundary_mode == "full_chunk":
+            too_short = [ep for ep in dataset.eligible_episode_indices
+                         if dataset.task.terminal_frame(ep) < 7]
+            if too_short:
+                raise ValueError(f"Episodes too short for a full action chunk: {too_short}")
         if (str(cfg.dynamics.terminal_mode) == "reward_threshold"
                 and any(reward == 0.0 for reward in dataset.task.terminal_rewards.values())):
             raise ValueError(
@@ -155,6 +166,12 @@ class OfflineBPPODPNoDepthWorkspace:
         train_loader = DataLoader(
             Subset(dataset, train_indices), shuffle=True, drop_last=True, **loader_kwargs
         )
+        if len(train_loader) == 0:
+            raise ValueError(
+                f"Training loader has no complete batches: {len(train_indices)} samples, "
+                f"batch_size={int(cfg.training.batch_size)} with drop_last=True. "
+                "Reduce batch_size or add training samples."
+            )
         validation_loader = DataLoader(
             Subset(dataset, validation_indices), shuffle=False, drop_last=False, **loader_kwargs
         )
@@ -404,6 +421,7 @@ class OfflineBPPODPNoDepthWorkspace:
                 "use_action_embed": False,
                 "use_conv_action_embed": False,
                 "predict_r": True,
+                "mask_next_obs_padding": str(OmegaConf.select(cfg, "data.boundary_mode", default="legacy")) == "full_chunk",
                 "dynamics_type": "mlp",
                 "policy": {"use_pc_color": True},
                 "dynamics": {
@@ -494,6 +512,7 @@ class OfflineBPPODPNoDepthWorkspace:
             coverage_indices = [index for index in subset.indices
                                 if int(frames[index]) in (
                                     0, dataset.task.terminal_frame(int(episodes[index]))
+                                    - (7 if dataset.boundary_mode == "full_chunk" else 0)
                                 )]
             if not coverage_indices:
                 raise ValueError("No terminal classifier coverage samples")
@@ -578,7 +597,8 @@ class OfflineBPPODPNoDepthWorkspace:
                     for episode, frame in zip(batch["episode_index"].tolist(),
                                               batch["frame_index"].tolist(), strict=True):
                         if (dataset.task.terminal_rewards[int(episode)] == 0.0
-                                and int(frame) == dataset.task.terminal_frame(int(episode))):
+                                and int(frame) == dataset.task.terminal_frame(int(episode))
+                                - (7 if dataset.boundary_mode == "full_chunk" else 0)):
                             terminal_failure_centers_seen += 1
                 train_loss = float(loss.detach().cpu().item())
                 train_losses.append(train_loss)
@@ -626,7 +646,8 @@ class OfflineBPPODPNoDepthWorkspace:
                     for episode, frame in zip(batch["episode_index"].tolist(),
                                               batch["frame_index"].tolist(), strict=True):
                         if (dataset.task.terminal_rewards[int(episode)] == 0.0
-                                and int(frame) == dataset.task.terminal_frame(int(episode))):
+                                and int(frame) == dataset.task.terminal_frame(int(episode))
+                                - (7 if dataset.boundary_mode == "full_chunk" else 0)):
                             terminal_failure_centers_seen += 1
 
             validation_losses: list[np.ndarray] = []
@@ -658,7 +679,7 @@ class OfflineBPPODPNoDepthWorkspace:
                         terminal_validation_positive += int(target.sum().item())
                         terminal_validation_total += int(target.numel())
                     val_loss, reward_metrics = dynamics.validate_with_reward_metrics(
-                        inputs, targets
+                        inputs, targets, next_obs_padding_mask=batch.get("next_obs_padding_mask")
                     )
                     validation_losses.append(np.asarray(val_loss))
                     validation_batch_sizes.append(int(batch["action"].shape[0]))

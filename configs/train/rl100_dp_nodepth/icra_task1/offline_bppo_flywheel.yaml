@@ -25,6 +25,8 @@ data:
   dataset_repo_id: lerobot/your_dataset
   video_backend: pyav
   validation_fraction: 0.10
+  # Use only complete 8-action chunks that do not cross the task terminal.
+  boundary_mode: full_chunk
 
 runtime:
   device: cuda:0

@@ -47,8 +47,12 @@ class LeRobotDPNoDepthTransitionDataset(Dataset):
         excluded_episode_indices: list[int] | tuple[int, ...],
         gamma: float = 0.99,
         video_backend: str = "pyav",
+        boundary_mode: str = "legacy",
     ) -> None:
         super().__init__()
+        if boundary_mode not in {"legacy", "terminal_pad", "full_chunk"}:
+            raise ValueError("boundary_mode must be 'legacy', 'terminal_pad', or 'full_chunk'")
+        self.boundary_mode = boundary_mode
         self.dataset_root = Path(dataset_root).expanduser().resolve()
         info_path = self.dataset_root / "meta" / "info.json"
         if not info_path.is_file():
@@ -85,6 +89,20 @@ class LeRobotDPNoDepthTransitionDataset(Dataset):
             excluded_episode_indices,
         )
         self.eligible_episode_indices = self.task.eligible_episode_indices
+        # Explicit per-episode terminal lookup for boundary padding. The base
+        # LeRobot dataset may contain legitimate frames after a task terminal.
+        self._terminal_indices = {}
+        if self.boundary_mode in {"terminal_pad", "full_chunk"}:
+            for index, (episode_value, frame_value) in enumerate(zip(
+                self.base.hf_dataset["episode_index"], self.base.hf_dataset["frame_index"], strict=True
+            )):
+                episode, frame = _as_int(episode_value), _as_int(frame_value)
+                if episode in self.task.terminal_frames and frame == self.task.terminal_frame(episode):
+                    if episode in self._terminal_indices:
+                        raise ValueError(f"Duplicate terminal frame for episode {episode}")
+                    self._terminal_indices[episode] = index
+            if set(self._terminal_indices) != set(self.eligible_episode_indices):
+                raise ValueError("Missing terminal frame in dataset")
         self._normalizer = None
 
     def _read_episode_lengths(self) -> dict[int, int]:
@@ -118,7 +136,8 @@ class LeRobotDPNoDepthTransitionDataset(Dataset):
                 zip(episodes, frames, strict=True)
             )
             if (episode := _as_int(episode_value)) in episode_indices
-            and _as_int(frame_value) <= self.task.terminal_frame(episode)
+            and _as_int(frame_value) + (7 if self.boundary_mode == "full_chunk" else 0)
+            <= self.task.terminal_frame(episode)
         ]
 
     def __len__(self) -> int:
@@ -149,6 +168,88 @@ class LeRobotDPNoDepthTransitionDataset(Dataset):
         return reward, not_done_tensor, return_value, done
 
     def __getitem__(self, index: int) -> dict[str, Any]:
+        if self.boundary_mode == "legacy":
+            return self._legacy_getitem(index)
+        item = self.base[index]
+        episode_index = _as_int(item["episode_index"])
+        frame_index = _as_int(item["frame_index"])
+        if episode_index not in self.task.terminal_frames:
+            raise IndexError(f"Episode {episode_index} is excluded from training")
+        terminal = self.task.terminal_frame(episode_index)
+        if frame_index > terminal:
+            raise IndexError(f"Frame {frame_index} is after episode {episode_index} terminal {terminal}")
+        if self.boundary_mode == "full_chunk" and frame_index + 7 > terminal:
+            raise IndexError(f"Action chunk at frame {frame_index} crosses episode {episode_index} terminal {terminal}")
+
+        state = item["observation.state"].to(torch.float32)
+        action = item["action"].to(torch.float32).clone()
+        obs = {"agent_pos": state[:2]}
+        next_obs = {"agent_pos": state[2:4].clone()}
+        # Target positions beyond the terminal are padding, not recorded
+        # post-terminal transitions. Reuse the terminal values only as an
+        # explicitly marked padding convention; downstream losses must use
+        # the masks before this candidate is used for training.
+        action_offsets = tuple(range(-1, 23))
+        if frame_index + action_offsets[-1] > terminal:
+            terminal_action = action[terminal - frame_index + 1].clone()
+            for index, offset in enumerate(action_offsets):
+                if frame_index + offset > terminal:
+                    action[index] = terminal_action
+        needs_terminal_obs = any(frame_index + offset > terminal for offset in (7, 8))
+        terminal_item = self.base[self._terminal_indices[episode_index]] if needs_terminal_obs else None
+        if terminal_item is not None:
+            terminal_state = terminal_item["observation.state"].to(torch.float32)[1]
+            for index, offset in enumerate((7, 8)):
+                if frame_index + offset > terminal:
+                    next_obs["agent_pos"][index] = terminal_state
+        for key in self.image_keys:
+            images = item[key]
+            if images.dtype == torch.uint8:
+                images = images.to(torch.float32) / 255.0
+            else:
+                images = images.to(torch.float32)
+            obs[key] = images[:2]
+            next_obs[key] = images[2:4].clone()
+            if terminal_item is not None:
+                terminal_image = terminal_item[key]
+                if terminal_image.dtype == torch.uint8:
+                    terminal_image = terminal_image.to(torch.float32) / 255.0
+                else:
+                    terminal_image = terminal_image.to(torch.float32)
+                for index, offset in enumerate((7, 8)):
+                    if frame_index + offset > terminal:
+                        next_obs[key][index] = terminal_image[1]
+
+        reward, not_done, return_value, done = self._transition_targets(
+            episode_index, frame_index
+        )
+        return {
+            "obs": obs,
+            "next_obs": next_obs,
+            "action": action[self.CURRENT_ACTION_SLICE],
+            "next_action": action[self.NEXT_ACTION_SLICE],
+            "reward": reward,
+            "not_done": not_done,
+            "done": done,
+            "return": return_value,
+            "episode_index": torch.tensor(episode_index, dtype=torch.long),
+            "frame_index": torch.tensor(frame_index, dtype=torch.long),
+            "action_padding_mask": torch.tensor(
+                [frame_index + offset > terminal for offset in action_offsets[:16]], dtype=torch.bool
+            ),
+            "next_action_padding_mask": torch.tensor(
+                [frame_index + offset > terminal for offset in action_offsets[8:24]], dtype=torch.bool
+            ),
+            "next_obs_padding_mask": torch.tensor(
+                [
+                    frame_index + offset > terminal
+                    for offset in (7, 8)
+                ],
+                dtype=torch.bool,
+            ),
+        }
+
+    def _legacy_getitem(self, index: int) -> dict[str, Any]:
         item = self.base[index]
         episode_index = _as_int(item["episode_index"])
         frame_index = _as_int(item["frame_index"])

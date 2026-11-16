@@ -73,3 +73,20 @@ For BC, train on successful data only. For mixed-outcome BPPO, use the
 and set its paths and episode count for the selected dataset. See the
 [BPPO guide](../../kuavo_model/rl100_bridge/dp_nodepth/bppo/README.md) for
 training and the learned terminal classifier's limitations.
+## Training boundaries
+
+The flywheel template sets `data.boundary_mode: full_chunk`: for the validated
+two-observation, eight-action policy, it selects only complete action chunks
+ending no later than the task terminal. A chunk ending at the terminal keeps
+its success reward. The next observation beyond that terminal is replaced by
+the terminal observation; this is a modeling convention, not a recorded
+post-terminal transition. In the MLP dynamics path, the padded
+observation's state-feature loss is masked while the reward loss remains active.
+Configurations with
+no boundary mode use `legacy` behavior, including existing expert-only setups.
+The learned terminal model is experimental, especially for time-limit
+truncations whose remaining time is not included in its inputs.
+
+The training entry's `--check-only` loads one sample and imports components; it
+does not run an optimizer update. An end-to-end smoke test must separately run
+the intended Critic, Dynamics and BPPO training steps.
