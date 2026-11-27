@@ -1,0 +1,68 @@
+# Simulation-only ICRA Task1 DP+PPO example: four environments, 500 updates.
+# Explicit inference_env: sim opts into simulation; omitted mode defaults to real.
+# Machine values belong outside Git.
+# Supply --parallel-runtime, --base-ckpt, --deploy-config and --output-root.
+policy:
+  type: diffusion
+  pretrained_path: /path/to/diffusion/pretrained_model
+  n_action_steps: null
+  freeze_encoder: true
+  encoder_lr_scale: 0.1
+rl:
+  algorithm: ppo
+  advantage: gae
+runtime:
+  device: cuda:0
+  seed: 1000
+parallel:
+  runtime_manifest: /path/to/runtime/runtime.json
+  worker_timeout_seconds: 240.0
+environment:
+  inference_env: sim
+  task_name: icra_task1
+  task_config: null
+  deploy_config: /path/to/validated_sim_deploy.yaml
+  num_envs: 4
+  max_episode_steps: 200
+  max_episode_seconds: 90.0
+critic:
+  hidden_dims: [512, 256]
+  freeze_encoder: true
+ppo:
+  gamma: 0.99
+  gae_lambda: 0.95
+  rollout_min_env_steps: 512  # Global physical-step budget; finish active episodes.
+  epochs: 1
+  minibatch_size: 4
+  actor_lr: 0.000001
+  critic_lr: 0.0001
+  clip_ratio: 0.1
+  value_clip: 0.2
+  normalize_advantage: true
+  max_grad_norm: 0.5
+  entropy_coef: 0.0
+  old_kl_coef: 0.0
+  reference_coef: 0.0
+  target_kl: 0.02
+  initial_ratio_tolerance: 0.01
+  diffusion_logprob_scope: executed_chunk
+  critic_warmup_updates: 1  # Counted within the 500 outer updates.
+training:
+  total_env_steps: null
+  output_root: outputs/post_training
+  run_name: icra_task1_diffusion_500
+  save_every_updates: 1     # Legacy field; scheduled saving uses checkpointing.
+  eval_every_updates: 0
+  save_rollouts: false
+  record_rollout_video: true
+checkpointing:
+  mode: scheduled
+  recovery_every_updates: 1
+  keep_recovery: 2
+  evaluation_every_updates: 50
+  evaluation_checkpoint_count: 10  # Target = 50 * 10 = 500 updates from base.
+evaluation:
+  episodes: 10
+  seed: 42
+  score_directory: null   # Set a host-visible env0 score path in runtime config.
+  checkpoint_timeout_seconds: 3600

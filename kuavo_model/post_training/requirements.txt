@@ -1,0 +1,9 @@
+# Install the ORIGINAL working LeTools/LeRobot environment first.
+# torch/torchvision and ROS dependencies stay at the source checkout's versions.
+# This file adds no SB3, legacy Gym, MuJoCo, PyTorch3D or RL-100 environment stack.
+PyYAML
+numpy
+safetensors
+diffusers
+# Optional video recording: system ffmpeg with libx264, or imageio-ffmpeg.
+# The recording-disabled training path does not require an encoder.

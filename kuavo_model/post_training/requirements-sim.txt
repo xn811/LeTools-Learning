@@ -1,0 +1,7 @@
+# Full recorded Python environment for Linux x86_64 / Python 3.12.
+# Run from the LeTools repository root, after installing environment-sim.yml.
+# Install the CUDA PyTorch pair first; see environment/README.md.
+# This is a recorded version snapshot, not a hash-locked, clean-install certification.
+-r requirements-sim.lock.txt
+-e .
+-e third_party/lerobot[training,dataset,diffusion]

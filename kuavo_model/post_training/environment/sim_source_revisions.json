@@ -1,0 +1,30 @@
+{
+  "format_version": 1,
+  "scope": "diffusion_ppo_linux_simulation",
+  "platform": {"system": "Linux", "architecture": "x86_64", "python": "3.12.12", "glibc": "2.31"},
+  "sources": {
+    "letools_parent": {
+      "commit": "b3437257bb4c9c13787cda2712ced7733489a3c4",
+      "installation": "editable repository root, with this additive patch applied",
+      "dirty_status_captured": false
+    },
+    "lerobot": {
+      "repository": "https://github.com/huggingface/lerobot.git",
+      "commit": "a07f22e22ce88cddff1f6eddced9ea008fbfc37c",
+      "distribution_version": "0.5.2",
+      "installation": "editable third_party/lerobot",
+      "dirty_status_captured": false
+    }
+  },
+  "sdk": {"simulation": "1.2.2", "real_robot": "1.3.3", "real_online_training_supported": false},
+  "snapshot": {
+    "source": "sanitized installed-distribution and Conda metadata supplied by the operator",
+    "pip_versions": "../requirements-sim.lock.txt",
+    "conda_versions_and_builds": "conda-sim.snapshot.txt",
+    "ros_sources": "ros_noetic/sources.lock.json",
+    "package_urls_and_hashes_captured": false,
+    "conda_channels_captured": false,
+    "fresh_reinstall_verified": false,
+    "review_items": ["TorchCodec 0.10.0 and PyTorch 2.9.1 differ from the upstream compatibility matrix; dataset decoder ABI is not certified by rollout video validation."]
+  }
+}

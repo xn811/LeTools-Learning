@@ -1,0 +1,26 @@
+{
+  "source_commit": "08b012c038e575d7fe1d538f11235a994159dc93",
+  "changes": [
+    {
+      "file": "src/module.hpp",
+      "description": "Propagate NumPy C-API initialization errors instead of continuing with a null API table.",
+      "pattern": "static void \\* do_numpy_import\\(\\s*\\)\\s*\\{\\s*import_array\\(\\s*\\);\\s*return nullptr;\\s*\\}",
+      "replacement": "static void do_numpy_import()\n{\n    if (_import_array() < 0)\n        bp::throw_error_already_set();\n}",
+      "expected_matches": 1
+    },
+    {
+      "file": "python/cv_bridge/core.py",
+      "description": "Replace the ndarray.newbyteorder method removed in NumPy 2.",
+      "pattern": "im = im\\.byteswap\\(\\)\\.newbyteorder\\(\\)",
+      "replacement": "im = im.byteswap().view(im.dtype.newbyteorder())",
+      "expected_matches": 1
+    },
+    {
+      "file": "python/cv_bridge/core.py",
+      "description": "Use the supported ndarray.tobytes spelling.",
+      "pattern": "\\.tostring\\(\\)",
+      "replacement": ".tobytes()",
+      "expected_matches": 2
+    }
+  ]
+}

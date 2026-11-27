@@ -1,0 +1,13 @@
+# Linux x86_64 bootstrap. This resolves transitive Conda dependencies again.
+# Full observed Conda versions/builds are in conda-sim.snapshot.txt.
+# No machine prefix or private package channel is embedded.
+name: letools_post_training
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12.12
+  - pip=26.2.2
+  - wheel=0.48.0
+  - ffmpeg=6.1.1
+  - pyaudio=0.2.14
