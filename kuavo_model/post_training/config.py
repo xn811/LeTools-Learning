@@ -1,0 +1,230 @@
+"""Strict, small configuration surface for the first GAE/PPO implementation."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import math
+from pathlib import Path
+import re
+
+import yaml
+
+from .tasks.registry import DEFAULT_INFERENCE_ENV, get_task_registration, resolve_inference_env, resolve_task
+
+
+DEFAULTS = {
+    "source_repo": None,       # Reserved provenance field in config_resolved.yaml.
+    "policy": {"type": "diffusion", "pretrained_path": None, "n_action_steps": None,
+               "freeze_encoder": True, "encoder_lr_scale": 0.1},
+    "rl": {"algorithm": "ppo", "advantage": "gae"},
+    "runtime": {"device": "cuda:0", "seed": 1000},
+    "parallel": {"runtime_manifest": None, "worker_timeout_seconds": 240.0},
+    "environment": {"inference_env": DEFAULT_INFERENCE_ENV, "task_name": None, "task_config": None,
+                    "deploy_config": None, "num_envs": 1,
+                    "control_hz": 10, "max_episode_steps": 600,
+                    "max_episode_seconds": 90.0, "init_timeout_seconds": 120.0,
+                    "operation_timeout_seconds": 30.0, "observation_timeout_seconds": 10.0,
+                    "max_observation_age_seconds": 2.0, "success_grace_seconds": 0.1,
+                    "expected_simulator_node": None, "init_service": None, "reset_service": None,
+                    "start_service": None, "success_topic": None, "stop_topic": None, "pause_topic": None},
+    "reward": {"success": 1.0, "step_penalty": 0.0},
+    "critic": {"hidden_dims": [512, 256], "freeze_encoder": True},
+    "ppo": {"gamma": 0.99, "gae_lambda": 0.95, "rollout_min_env_steps": 1024,
+            "epochs": 4, "minibatch_size": 16, "actor_lr": 1.0e-6, "critic_lr": 1.0e-4,
+            "clip_ratio": 0.1, "value_clip": 0.2, "normalize_advantage": True,
+            "max_grad_norm": 0.5, "entropy_coef": 0.0, "old_kl_coef": 0.0,
+            "reference_coef": 0.0, "target_kl": 0.02,
+            "initial_ratio_tolerance": 0.01, "diffusion_logprob_scope": "executed_chunk",
+            "critic_warmup_updates": 1},
+    "training": {"total_env_steps": 10000, "output_root": "outputs/post_training",
+                 "run_name": "post_training", "save_every_updates": 1,
+                 "eval_every_updates": 5, "eval_episodes": 5, "eval_seed": 2000,
+                 "save_rollouts": False, "record_rollout_video": False},
+    "checkpointing": {"mode": "legacy", "recovery_every_updates": 5, "keep_recovery": 2,
+                      "evaluation_every_updates": 10, "evaluation_checkpoint_count": 10},
+    "evaluation": {"episodes": 10, "seed": 2000, "score_directory": None,
+                   "checkpoint_timeout_seconds": 3600},
+}
+
+
+def _merge_known(defaults, provided, prefix=""):
+    if not isinstance(provided, dict):
+        raise TypeError(f"{prefix or 'config'} must be a mapping")
+    unknown = set(provided) - set(defaults)
+    if unknown:
+        raise ValueError(f"Unknown config keys at {prefix or 'root'}: {sorted(unknown)}")
+    out = deepcopy(defaults)
+    for key, value in provided.items():
+        out[key] = _merge_known(defaults[key], value, prefix + key + ".") if isinstance(defaults[key], dict) else value
+    return out
+
+
+def resolve_config(provided: dict, overrides: dict | None = None, source_repo: Path | None = None) -> dict:
+    # First resolve the explicit selector; then apply task defaults before all
+    # training-YAML and CLI overrides. Actor family never chooses the task.
+    overrides = {section: {key: value for key, value in values.items() if value is not None}
+                 for section, values in (overrides or {}).items()}
+    selected = _merge_known(_merge_known(DEFAULTS, provided), overrides)["environment"]
+    task_path = selected["task_config"]
+    if task_path:
+        task_path = Path(task_path).expanduser()
+        if not task_path.is_absolute():
+            task_path = (source_repo or Path.cwd()) / task_path
+    task = resolve_task(selected["inference_env"], selected["task_name"], task_path)
+    defaults = _merge_known(DEFAULTS, {
+        "environment": task.definition["environment"], "reward": task.definition["reward"],
+    })
+    cfg = _merge_known(_merge_known(defaults, provided), overrides)
+    cfg["environment"]["inference_env"] = resolve_inference_env(cfg["environment"]["inference_env"])
+    cfg["environment"]["task_config"] = str(task.config_path)
+    validate_config(cfg)
+    return cfg
+
+
+def load_config(path: str | Path, source_repo: Path, overrides: dict | None = None) -> dict:
+    with Path(path).expanduser().open(encoding="utf-8") as handle:
+        cfg = resolve_config(yaml.safe_load(handle) or {}, overrides, source_repo)
+    for section, key in (("policy", "pretrained_path"), ("environment", "deploy_config"),
+                         ("training", "output_root")):
+        value = cfg[section][key]
+        if not value:
+            flag = {("policy", "pretrained_path"): "--base-ckpt",
+                    ("environment", "deploy_config"): "--deploy-config",
+                    ("training", "output_root"): "--output-root"}[section, key]
+            raise ValueError(f"{section}.{key} is required; set it in the runtime YAML or pass {flag}")
+        resolved = Path(value).expanduser()
+        cfg[section][key] = str((source_repo / resolved).resolve() if not resolved.is_absolute() else resolved.resolve())
+    cfg["source_repo"] = str(source_repo)
+    manifest = cfg["parallel"]["runtime_manifest"]
+    if manifest:
+        manifest = Path(manifest).expanduser()
+        cfg["parallel"]["runtime_manifest"] = str((source_repo / manifest).resolve()
+                                                  if not manifest.is_absolute() else manifest.resolve())
+    scores = cfg["evaluation"]["score_directory"]
+    if scores:
+        scores = Path(scores).expanduser()
+        cfg["evaluation"]["score_directory"] = str((source_repo / scores).resolve() if not scores.is_absolute() else scores.resolve())
+    return cfg
+
+
+def validate_config(cfg: dict) -> None:
+    schedule = cfg["checkpointing"]
+    if schedule["mode"] not in {"legacy", "scheduled"}:
+        raise ValueError("checkpointing.mode must be legacy or scheduled")
+    for key in ("recovery_every_updates", "keep_recovery", "evaluation_every_updates", "evaluation_checkpoint_count"):
+        if type(schedule[key]) is not int or schedule[key] <= 0:
+            raise ValueError(f"checkpointing.{key} must be a positive integer")
+    if schedule["keep_recovery"] < 2:
+        raise ValueError("checkpointing.keep_recovery must retain at least two committed recovery generations")
+    if schedule["evaluation_every_updates"] % schedule["recovery_every_updates"]:
+        raise ValueError("evaluation_every_updates must be a multiple of recovery_every_updates")
+    if schedule["mode"] == "scheduled":
+        if cfg["training"]["total_env_steps"] is not None or cfg["training"]["eval_every_updates"] != 0:
+            raise ValueError("scheduled mode requires total_env_steps: null and eval_every_updates: 0; evaluate the frozen manifest after training")
+    elif cfg["training"]["total_env_steps"] is None:
+        raise ValueError("legacy mode requires a positive total_env_steps")
+    scores = cfg["evaluation"]["score_directory"]
+    if scores is not None and (not isinstance(scores, str) or not scores.strip()):
+        raise ValueError("evaluation.score_directory must be null or a nonempty path")
+    for section, keys in {
+        "policy": ("freeze_encoder",), "critic": ("freeze_encoder",),
+        "ppo": ("normalize_advantage",), "training": ("save_rollouts", "record_rollout_video"),
+    }.items():
+        for key in keys:
+            if type(cfg[section][key]) is not bool:
+                raise ValueError(f"{section}.{key} must be a YAML boolean")
+    numeric_keys = {
+        "policy": ("encoder_lr_scale",),
+        "ppo": ("gamma", "gae_lambda", "clip_ratio", "actor_lr", "critic_lr", "max_grad_norm",
+                "entropy_coef", "old_kl_coef", "reference_coef", "initial_ratio_tolerance"),
+        "environment": ("max_episode_seconds", "init_timeout_seconds", "operation_timeout_seconds",
+                        "observation_timeout_seconds", "max_observation_age_seconds", "success_grace_seconds"),
+        "reward": ("success", "step_penalty"),
+    }
+    for section, keys in numeric_keys.items():
+        for key in keys:
+            value = cfg[section][key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{section}.{key} must be a finite number")
+    if not isinstance(cfg["training"]["run_name"], str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+", cfg["training"]["run_name"]):
+        raise ValueError("training.run_name must be one simple directory-name component")
+    if cfg["rl"] != {"algorithm": "ppo", "advantage": "gae"}:
+        raise ValueError("v1 implements online PPO with GAE only; IQL and SAC are not implemented")
+    if cfg["policy"]["type"] != "diffusion":
+        raise ValueError("This release requires policy.type: diffusion")
+    env = cfg["environment"]
+    get_task_registration(env["inference_env"], env["task_name"])
+    if type(env["num_envs"]) is not int or env["num_envs"] not in {1, 2, 4}:
+        raise ValueError("environment.num_envs must be 1, 2 or 4")
+    if env["num_envs"] > 1 and resolve_inference_env(env["inference_env"]) != "sim":
+        raise ValueError("The two/four-environment backend is simulation-only")
+    manifest = cfg["parallel"]["runtime_manifest"]
+    if manifest is not None and (not isinstance(manifest, str) or not manifest.strip()):
+        raise ValueError("parallel.runtime_manifest must be null or a nonempty path")
+    if (env["num_envs"] > 1) != bool(manifest):
+        raise ValueError("Two/four environments require an isolated parallel.runtime_manifest; single environment requires null")
+    timeout = cfg["parallel"]["worker_timeout_seconds"]
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("parallel.worker_timeout_seconds must be positive and finite")
+    positive = [("ppo", k) for k in ("epochs", "minibatch_size", "rollout_min_env_steps",
+                 "actor_lr", "critic_lr", "max_grad_norm", "initial_ratio_tolerance")]
+    positive += [("environment", k) for k in ("control_hz", "max_episode_steps", "max_episode_seconds",
+                 "init_timeout_seconds", "operation_timeout_seconds", "observation_timeout_seconds",
+                 "max_observation_age_seconds")]
+    positive += [("training", k) for k in ("save_every_updates", "eval_episodes")]
+    if cfg["training"]["total_env_steps"] is not None:
+        positive.append(("training", "total_env_steps"))
+    positive += [("evaluation", "episodes"), ("evaluation", "checkpoint_timeout_seconds")]
+    for section, key in positive:
+        value = cfg[section][key]
+        if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError(f"{section}.{key} must be positive and finite")
+    integers = {"ppo": ("epochs", "minibatch_size", "rollout_min_env_steps", "critic_warmup_updates"),
+                "environment": ("control_hz", "max_episode_steps", "num_envs"),
+                "training": ("total_env_steps", "save_every_updates", "eval_every_updates", "eval_episodes", "eval_seed"),
+                "evaluation": ("episodes", "seed", "checkpoint_timeout_seconds"), "runtime": ("seed",)}
+    for section, keys in integers.items():
+        for key in keys:
+            if section == "training" and key == "total_env_steps" and cfg[section][key] is None:
+                continue
+            if type(cfg[section][key]) is not int or cfg[section][key] < 0:
+                raise ValueError(f"{section}.{key} must be a nonnegative integer")
+    ppo = cfg["ppo"]
+    if not 0 < ppo["gamma"] <= 1 or not 0 <= ppo["gae_lambda"] <= 1:
+        raise ValueError("gamma must be in (0,1], gae_lambda in [0,1]")
+    if not 0 < ppo["clip_ratio"] < 1:
+        raise ValueError("clip_ratio must be in (0,1)")
+    for key in ("entropy_coef", "old_kl_coef", "reference_coef"):
+        if not math.isfinite(ppo[key]) or ppo[key] < 0:
+            raise ValueError(f"ppo.{key} must be finite and nonnegative")
+    for key in ("value_clip", "target_kl"):
+        value = ppo[key]
+        if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0):
+            raise ValueError(f"ppo.{key} must be null or a positive finite number")
+    if ppo["diffusion_logprob_scope"] not in {"executed_chunk", "full_horizon"}:
+        raise ValueError("diffusion_logprob_scope must be executed_chunk or full_horizon")
+    policy = cfg["policy"]
+    if policy["n_action_steps"] is not None and (type(policy["n_action_steps"]) is not int or policy["n_action_steps"] < 1):
+        raise ValueError("policy.n_action_steps must be null or a positive integer")
+    if not 0 < policy["encoder_lr_scale"] <= 1:
+        raise ValueError("encoder_lr_scale must be in (0,1]")
+    if not cfg["critic"]["hidden_dims"] or any(type(x) is not int or x <= 0 for x in cfg["critic"]["hidden_dims"]):
+        raise ValueError("critic.hidden_dims must contain positive integers")
+    for key in ("success", "step_penalty"):
+        if not math.isfinite(cfg["reward"][key]):
+            raise ValueError(f"reward.{key} must be finite")
+    if cfg["reward"]["success"] <= 0 or cfg["reward"]["step_penalty"] < 0:
+        raise ValueError("reward.success must be positive and step_penalty nonnegative")
+    if not math.isfinite(env["success_grace_seconds"]) or env["success_grace_seconds"] < 0:
+        raise ValueError("success_grace_seconds must be finite and nonnegative")
+    if env["inference_env"] == "sim":
+        ros_names = ("expected_simulator_node", "init_service", "reset_service", "start_service",
+                     "success_topic", "stop_topic", "pause_topic")
+        for key in ros_names:
+            if not isinstance(env[key], str) or not env[key].startswith("/") or len(env[key]) < 2:
+                raise ValueError(f"environment.{key} must be an absolute ROS name")
+        if len({env[key] for key in ros_names}) != len(ros_names):
+            raise ValueError("Task ROS service/topic/node names must be distinct")
