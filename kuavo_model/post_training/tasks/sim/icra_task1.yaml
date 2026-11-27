@@ -1,0 +1,42 @@
+# Public task defaults. No checkpoint or machine-specific paths belong here.
+inference_env: sim
+task_name: icra_task1
+
+deployment:
+  inference_env: sim
+  env_name: Kuavo-Sim
+  real: false
+  platform_type: 4pro
+  which_arm: both
+  eef_type: rq2f85
+  control_mode: joint
+  only_arm: true
+
+dimensions:
+  state: 16
+  action: 16
+
+environment:
+  num_envs: 1
+  control_hz: 10
+  max_episode_steps: 600
+  max_episode_seconds: 90.0
+  init_timeout_seconds: 120.0
+  operation_timeout_seconds: 30.0
+  observation_timeout_seconds: 10.0
+  max_observation_age_seconds: 2.0
+  success_grace_seconds: 0.1
+  expected_simulator_node: /simulator_task1
+  init_service: /simulator/init
+  reset_service: /simulator/reset
+  start_service: /simulator/start
+  success_topic: /simulator/success
+  stop_topic: /kuavo/stop_state
+  pause_topic: /kuavo/pause_state
+
+# First simulator success pays once and terminates the episode.
+# Operational time/step limits truncate and retain the final value bootstrap.
+# Reward is not based on gripper release or the simulator's component scores.
+reward:
+  success: 1.0
+  step_penalty: 0.0
