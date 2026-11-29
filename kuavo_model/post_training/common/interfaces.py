@@ -12,3 +12,4 @@ class PolicyCapabilities:
     native_checkpoint_export: bool = True
     batched_sampling: bool = True
     trainable_entropy: bool = False
+    composite_checkpoint_export: bool = False
