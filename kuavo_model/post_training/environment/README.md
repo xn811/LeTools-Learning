@@ -13,7 +13,7 @@ SDK 1.2.2 与 KuavoSimEnv。模式选择不会启动 ROS 节点、仿真器或�
 `kuavo-humanoid-sdk==1.3.3`。请使用独立环境。本版没有实现或验证真机在线 PPO，
 安装 SDK 1.3.3 不会启用真机训练。**
 
-## 文件与版本来源
+## 文件与版本记录
 
 | 文件 | 作用 |
 |---|---|
@@ -39,15 +39,12 @@ Conda channel、wheel 来源/哈希、系统 apt 包版本和源码 dirty 状态
 ### 已知待核验项
 
 原环境记录 `torch==2.9.1`、`torchvision==0.24.1`、`torchcodec==0.10.0`。
-PyTorch 官方给出的 2.9.1 配套 torchvision 为 0.24.1；但 TorchCodec 上游表中
-0.10 对应 PyTorch 2.10，0.9/0.8 对应 PyTorch 2.9。
+PyTorch 2.9.1 配套 torchvision 为 0.24.1；TorchCodec 0.10 对应 PyTorch 2.10，
+0.9/0.8 对应 PyTorch 2.9。
 本版保留实测环境版本，没有静默降级或升级包。
 ROS 图像采集和 FFmpeg MP4 验收不能替代 TorchCodec 数据集解码 ABI 验收。
 正式将该快照标为“全新安装通过”之前，应在独立环境检查依赖解析和解码兼容性。
 不要在正在训练的环境中为此更改包版本。
-
-- [PyTorch 历史版本安装表](https://pytorch.org/get-started/previous-versions/)
-- [TorchCodec 兼容表](https://github.com/meta-pytorch/torchcodec#compatibility-with-torch-versions)
 
 ## 完整快照的独立环境复核
 

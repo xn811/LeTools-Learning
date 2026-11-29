@@ -11,6 +11,7 @@ policy:
 rl:
   algorithm: ppo
   advantage: gae
+  residual_rl: false
 runtime:
   device: cuda:0
   seed: 1000
@@ -62,6 +63,7 @@ checkpointing:
   evaluation_every_updates: 50
   evaluation_checkpoint_count: 10  # Target = 50 * 10 = 500 updates from base.
 evaluation:
+  at_checkpoints: false
   episodes: 10
   seed: 42
   score_directory: null   # Set a host-visible env0 score path in runtime config.

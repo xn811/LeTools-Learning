@@ -1,0 +1,74 @@
+# ICRA Task1 residual SAC: frozen Diffusion Policy, four environments.
+# Supply model, deployment and runtime paths outside the repository.
+policy:
+  type: diffusion
+  pretrained_path: /path/to/diffusion/pretrained_model
+  n_action_steps: 8
+  freeze_encoder: true
+  encoder_lr_scale: 0.1
+rl:
+  algorithm: sac
+  residual_rl: true
+runtime:
+  device: cuda:0
+  seed: 1000
+parallel:
+  runtime_manifest: /path/to/runtime/runtime.json
+  worker_timeout_seconds: 240.0
+environment:
+  inference_env: sim
+  task_name: icra_task1
+  task_config: null
+  deploy_config: /path/to/sim_deploy.yaml
+  num_envs: 4
+  max_episode_steps: 200
+  max_episode_seconds: 90.0
+critic:
+  hidden_dims: [256, 256]
+  freeze_encoder: true
+residual:
+  hidden_dims: [256, 256]
+  scale: 0.05  # Native normalized action coordinates.
+  log_std_init: 0.0
+  log_std_min: -11.512925464970229  # log(1e-5)
+  log_std_max: 1.6094379124341003   # log(5)
+  action_low: null
+  action_high: null
+sac:
+  gamma: 0.9961998380252306  # Physical-step discount; gamma**8 = 0.97.
+  collect_min_env_steps: 512  # Global physical-step budget; finish active episodes.
+  replay_capacity: 5000      # Chunk transitions; RGB frames are stored on disk.
+  learning_starts: 128
+  batch_size: 64
+  updates_per_transition: 1.0  # Gradient steps per new chunk transition.
+  actor_update_interval: 1
+  actor_lr: 0.0003
+  critic_lr: 0.0003
+  temperature_lr: 0.0003
+  initial_temperature: 0.01
+  learn_temperature: true
+  target_entropy: 64.0  # Unit residual coordinates: 0.5 * 8 steps * 16 actions.
+  tau: 0.005
+  max_grad_norm: 10.0
+  backup_entropy: false
+  actor_q_reduction: mean
+training:
+  total_env_steps: null
+  output_root: /path/to/runtime/outputs
+  run_name: icra_task1_diffusion_residual_sac
+  save_every_updates: 1
+  eval_every_updates: 0
+  save_rollouts: false
+  record_rollout_video: true
+checkpointing:
+  mode: scheduled
+  recovery_every_updates: 1
+  keep_recovery: 2
+  evaluation_every_updates: 1
+  evaluation_checkpoint_count: 3  # Three collect/update cycles.
+evaluation:
+  at_checkpoints: true
+  episodes: 1
+  seed: 42
+  score_directory: null
+  checkpoint_timeout_seconds: 3600

@@ -25,7 +25,7 @@ Ubuntu 20.04 系统 ROS 扩展面向 Python 3.8，固定 LeRobot 则使用 Pytho
 - 系统构建工具 `git`、`g++`、`make`、`pkg-config`、`binutils`，以及
   系统 tf2 的头文件、动态库及 pkg-config 文件，OpenCV 4、Boost 开发头文件和对应的 Boost.Regex 动态库。Ubuntu 20.04 对应
   `build-essential pkg-config binutils libopencv-dev libboost-regex-dev liblz4-dev`。
-- 原仓库及其固定 LeRobot 子模块已检出；本模块运行时不导入 RL-100：
+- 原仓库及其固定 `third_party/lerobot` 子模块已检出：
 
 ~~~bash
 git submodule update --init third_party/lerobot
@@ -121,19 +121,6 @@ bash kuavo_model/post_training/environment/install.sh \
   对缓存功能引入前的产物，只迁移本工具指定旧版本构建器、相同解释器/编译器和
   完全匹配的 Boost.Build 配置生成的库。没有匹配缓存时仍从官方固定源码编译。
   缓存路径和迁移来源只记录在仓库外，不写入公开的主机配置。
-
-来源：
-
-- [vision_opencv 1.16.2](https://github.com/ros-perception/vision_opencv/tree/08b012c038e575d7fe1d538f11235a994159dc93)
-- [geometry2 0.7.10](https://github.com/ros/geometry2/tree/40ce3df158c80cc4ac5edc5b1c22fe833d0cbc4c)
-- [ros_comm 1.17.4](https://github.com/ros/ros_comm/tree/25d371664e34ec9d26ee331434de9a38c412c890)
-- [Boost 1.85.0 官方下载校验](https://archives.boost.io/release/1.85.0/source/boost_1_85_0.tar.bz2.json)
-- [Boost.Python 构建配置](https://www.boost.org/doc/libs/1_85_0/libs/python/doc/html/building/configuring_boost_build.html)
-- [NumPy 2 迁移指南](https://numpy.org/doc/2.0/numpy_2_0_migration_guide.html)
-
-上游 cv_bridge 源文件保留其原始 BSD / Apache 2.0 署名与许可证文本；
-下载的完整上游源码及本地修改均保存在运行目录中。geometry2、ros_comm 和 Boost
-保留各自原项目许可证及署名，安装产物附带相应源码/许可声明。
 
 ## 验收、加载和记录
 
