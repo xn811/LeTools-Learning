@@ -35,6 +35,8 @@ def main(mode="train"):
     parser.add_argument("--resume", help="Trusted local checkpoint directory or training_state/state.pt")
     parser.add_argument("--continue-from", help="Start a new scheduled phase from a completed phase's full training state")
     parser.add_argument("--checkpoint-manifest", help="Simulation-only frozen checkpoint suite using the original native evaluator")
+    parser.add_argument("--checkpoint-update", type=int,
+                        help="Evaluate one committed update from the manifest, including an unfinished schedule")
     parser.add_argument("--auto-recover", action="store_true", help="Rebuild owned simulators and resume full saved state after explicit collection sim_faults")
     parser.add_argument("--simulator-create-command", help="Trusted JSON argv used to create this parallel runtime")
     parser.add_argument("--max-recoveries", type=int)
@@ -45,6 +47,8 @@ def main(mode="train"):
     actions.add_argument("--check-only", action="store_true", help="Model/probability preflight; no ROS, no optimization")
     actions.add_argument("--export-only", action="store_true", help="Export/validate native weights; no ROS or optimization")
     args = parser.parse_args()
+    if args.checkpoint_update is not None and not args.checkpoint_manifest:
+        parser.error("--checkpoint-update requires --checkpoint-manifest")
     if args.auto_recover and (mode != "train" or not args.resume or args.continue_from
                              or args.check_only or args.export_only or args.checkpoint_manifest
                              or not args.simulator_create_command):
@@ -71,7 +75,7 @@ def main(mode="train"):
     source = configure_source_repo(args.source_repo)
     if args.checkpoint_manifest:
         from .sim_evaluation_suite import run_checkpoint_suite
-        result = run_checkpoint_suite(args.checkpoint_manifest, source)
+        result = run_checkpoint_suite(args.checkpoint_manifest, source, update_index=args.checkpoint_update)
         print(f"Checkpoint evaluation result: {result}")
         return
     overrides = {

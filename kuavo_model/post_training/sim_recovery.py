@@ -137,8 +137,10 @@ class RecoveryController:
         self.managed = False
 
 
-def evaluate_after_training(runtime, source, config, experiment):
+def evaluate_after_training(runtime, source, config, experiment, *, inference_env=None, update_index=None):
     """Run the frozen native suite in environment zero, after freeing the learner."""
+    if inference_env is not None:
+        require_simulation({"inference_env": inference_env}, "Native checkpoint evaluation")
     runtime = load_runtime(runtime, len(checked_owner(Path(runtime).parent)["workers"]))
     worker = runtime["workers"][0]
     pid = inspect_worker(runtime, worker)
@@ -175,9 +177,10 @@ else:
     with log.open("wb") as stream:
         subprocess.run([*namespace, sys.executable, "-B", "-c", probe, worker["ros_master_uri"]],
                        stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=200)
+        selected = ["--checkpoint-update", str(update_index)] if update_index is not None else []
         subprocess.run([*namespace, sys.executable, "-B", "-u", str(Path(source) / "kuavo_model/eval_post_training.py"),
                         "--source-repo", str(source), "--config", str(config),
                         "--inference-env", "sim",
-                        "--checkpoint-manifest", str(Path(experiment) / "evaluation_checkpoints.json")],
+                        "--checkpoint-manifest", str(Path(experiment) / "evaluation_checkpoints.json"), *selected],
                        cwd=directory, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    return directory / "summary.json"
+    return directory / ("summary.json" if update_index is None else f"summary_{update_index:06d}.json")

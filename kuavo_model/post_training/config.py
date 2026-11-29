@@ -57,7 +57,7 @@ DEFAULTS = {
                  "save_rollouts": False, "record_rollout_video": False},
     "checkpointing": {"mode": "legacy", "recovery_every_updates": 5, "keep_recovery": 2,
                       "evaluation_every_updates": 10, "evaluation_checkpoint_count": 10},
-    "evaluation": {"episodes": 10, "seed": 2000, "score_directory": None,
+    "evaluation": {"episodes": 10, "seed": 2000, "score_directory": None, "at_checkpoints": False,
                    "checkpoint_timeout_seconds": 3600},
 }
 
@@ -128,6 +128,13 @@ def load_config(path: str | Path, source_repo: Path, overrides: dict | None = No
 
 def validate_config(cfg: dict) -> None:
     validate_selection(cfg)
+    at_checkpoints = cfg["evaluation"]["at_checkpoints"]
+    if type(at_checkpoints) is not bool:
+        raise ValueError("evaluation.at_checkpoints must be a boolean")
+    if at_checkpoints and (cfg["checkpointing"]["mode"] != "scheduled"
+                           or cfg["environment"]["inference_env"] != "sim"
+                           or cfg["environment"]["num_envs"] != 4):
+        raise ValueError("evaluation.at_checkpoints requires scheduled four-environment simulation")
     schedule = cfg["checkpointing"]
     if schedule["mode"] not in {"legacy", "scheduled"}:
         raise ValueError("checkpointing.mode must be legacy or scheduled")
@@ -140,7 +147,7 @@ def validate_config(cfg: dict) -> None:
         raise ValueError("evaluation_every_updates must be a multiple of recovery_every_updates")
     if schedule["mode"] == "scheduled":
         if cfg["training"]["total_env_steps"] is not None or cfg["training"]["eval_every_updates"] != 0:
-            raise ValueError("scheduled mode requires total_env_steps: null and eval_every_updates: 0; evaluate the frozen manifest after training")
+            raise ValueError("scheduled mode requires total_env_steps: null and eval_every_updates: 0; use evaluation.at_checkpoints for intermediate native evaluation")
     elif cfg["training"]["total_env_steps"] is None:
         raise ValueError("legacy mode requires a positive total_env_steps")
     scores = cfg["evaluation"]["score_directory"]

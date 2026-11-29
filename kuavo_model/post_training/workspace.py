@@ -167,7 +167,8 @@ class PostTrainingWorkspace:
             information = json.loads(marker.read_text())
             settings = information["settings"] if new_phase else self.cfg["checkpointing"]
             schedule = CheckpointSchedule.open(information["experiment_root"], settings)
-            if schedule.directory != marker.parent.resolve() or schedule.marker["evaluation"] != self.cfg["evaluation"]:
+            evaluation = {"at_checkpoints": False, **schedule.marker["evaluation"]}
+            if schedule.directory != marker.parent.resolve() or evaluation != self.cfg["evaluation"]:
                 raise ValueError("Scheduled checkpoint location/evaluation protocol changed")
             latest = schedule.latest()
             if supplied.name != "last" and candidate.parent.parent.resolve() != latest:
@@ -568,6 +569,24 @@ class PostTrainingWorkspace:
         finally:
             self._close_environment(environment, suppress_errors=sys.exc_info()[0] is not None)
 
+    def _evaluate_scheduled_checkpoint(self):
+        """The caller must close every rollout worker before native deployment."""
+        from .sim_recovery import evaluate_after_training
+
+        runtime = self.cfg["parallel"]["runtime_manifest"]
+        report = evaluate_after_training(
+            runtime, self.cfg["source_repo"], self.run_dir / "config_resolved.yaml",
+            self.checkpoint_schedule.root, inference_env=self.task.inference_env,
+            update_index=self.update_index,
+        )
+        result = json.loads(report.read_text())
+        if (not result.get("complete") or len(result.get("results", [])) != 1
+                or result["results"][0].get("update_index") != self.update_index
+                or not result["results"][0].get("valid")):
+            raise RuntimeError(f"Checkpoint evaluation did not complete: {report}")
+        self.logger.record("native_checkpoint_evaluation", update_index=self.update_index,
+                           report=str(report), success_rate=result["results"][0]["success_rate"])
+
     def train_scheduled(self, resume=None, continue_from=None, recovery=None):
         probe = self.preflight()
         supplied = continue_from or resume
@@ -606,10 +625,18 @@ class PostTrainingWorkspace:
             else:
                 self.checkpoint_schedule.publish()
             target = self.checkpoint_schedule.target_update
-            if self.update_index < target:
+            online_evaluation = self.cfg["evaluation"]["at_checkpoints"]
+            retry_evaluation = online_evaluation and self.checkpoint_schedule.pinned(self.update_index)
+            if self.update_index < target or retry_evaluation:
                 stage = "recovery"
                 if recovery is not None:
                     self.logger.record("automatic_recovery_runtime", **recovery.prepare())
+                if retry_evaluation:
+                    # A crash after save or during evaluation resumes the saved
+                    # point, retries its evaluation, then collects the next batch.
+                    stage = "evaluation"
+                    self._evaluate_scheduled_checkpoint()
+            if self.update_index < target:
                 stage = "environment"
                 environment = self._new_environment()
             while self.update_index < target:
@@ -665,6 +692,14 @@ class PostTrainingWorkspace:
                     stage = "checkpoint"
                     self.save_checkpoint()
                 del rollout
+                if online_evaluation and self.checkpoint_schedule.pinned(self.update_index):
+                    stage = "evaluation"
+                    self._close_environment(environment)
+                    environment = None
+                    self._evaluate_scheduled_checkpoint()
+                    if self.update_index < target:
+                        stage = "environment"
+                        environment = self._new_environment()
             stage = "completion"
             manifest = self.checkpoint_schedule.publish()
             if not manifest["complete"]:
