@@ -8,6 +8,7 @@ import queue
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 from .worker_protocol import receive_packet, send_packet
 from .sim_faults import RECOVERABLE_CODES, SimulationFault
 from ..tasks.registry import require_simulation
+from ..common.parallel import PARALLEL_ENV_COUNTS
 
 
 LABEL = "org.letools.post_training"
@@ -65,12 +67,29 @@ def cpu_set(value):
     return result
 
 
-def load_runtime(path, num_envs):
+def runtime_for_mode(value, inference_env=None, *, context):
+    """Read legacy manifests only when the caller explicitly selected sim.
+
+    This returns a new mapping and never rewrites the operator's JSON. An
+    existing mode cannot be overridden, including null/unknown/real values.
+    General task/config mode resolution still defaults to real.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("Runtime manifest must be a mapping")
+    if inference_env is not None:
+        require_simulation({"inference_env": inference_env}, context)
+        if "inference_env" not in value:
+            value = {**value, "inference_env": inference_env}
+    require_simulation(value, context)
+    return value
+
+
+def load_runtime(path, num_envs, *, inference_env=None):
     value = json.loads(Path(path).read_text(encoding="utf-8"))
-    require_simulation(value, "Parallel simulator runtime manifest")
+    value = runtime_for_mode(value, inference_env, context="Parallel simulator runtime manifest")
     workers = value.get("workers", [])
     if (value.get("format_version") != 1 or value.get("complete") is not True
-            or len(workers) != num_envs or num_envs not in {2, 4}):
+            or len(workers) != num_envs or num_envs not in PARALLEL_ENV_COUNTS):
         raise ValueError("Parallel runtime must describe exactly two or four workers")
     for key in ("docker_command", "namespace_command"):
         if not isinstance(value.get(key), list) or not value[key] or any(
@@ -122,11 +141,24 @@ def inspect_worker(runtime, worker):
     return int(info["State"]["Pid"])
 
 
+def worker_session_directory(run_dir):
+    """Keep the first worker layout; reopened pools retain all earlier evidence."""
+    directory = Path(run_dir) / "workers"
+    try:
+        directory.mkdir()
+    except FileExistsError:
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("Existing workers path must be a real directory") from None
+        directory = Path(tempfile.mkdtemp(prefix="session_", dir=directory))
+    return directory
+
+
 class ParallelEnvironmentPool:
     def __init__(self, cfg, spec, feature_shapes, run_dir):
         require_simulation(cfg["environment"], "ParallelEnvironmentPool")
         self.num_envs = cfg["environment"]["num_envs"]
-        self.runtime = load_runtime(cfg["parallel"]["runtime_manifest"], self.num_envs)
+        self.runtime = load_runtime(cfg["parallel"]["runtime_manifest"], self.num_envs,
+                                    inference_env=cfg["environment"]["inference_env"])
         native_cpus = {cpu for worker in self.runtime["workers"] for cpu in worker["cpu_ids"]}
         if native_cpus & set(os.sched_getaffinity(0)):
             raise RuntimeError("Launch the learner with taskset on the runtime's learner_cpu_ids")
@@ -136,8 +168,7 @@ class ParallelEnvironmentPool:
         self.processes, self.logs, self.threads, self.pending = {}, {}, {}, {}
         self.identities = []
         self.closed = False
-        directory = Path(run_dir) / "workers"
-        directory.mkdir()
+        directory = worker_session_directory(run_dir)
         worker_script = Path(__file__).with_name("sim_rollout_worker.py")
         try:
             inspected = [(worker, inspect_worker(self.runtime, worker)) for worker in self.runtime["workers"]]

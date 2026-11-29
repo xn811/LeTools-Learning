@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
 import numpy as np
 
 from .sim_episode_lifecycle import EpisodeLifecycle, bounded_operation
-from .sim_faults import SimulationFault
+from .sim_faults import SimulationFault, sdk_initialization_fault
 from ..tasks.registry import require_simulation
 
 
@@ -67,7 +68,7 @@ class FreshnessMonitor:
             if not self.stale():
                 return
             time.sleep(0.05)
-        raise TimeoutError(f"Observation topics are missing/stale: {self.stale()}")
+        raise SimulationFault(f"Observation topics are missing/stale: {self.stale()}", "stale_observations")
 
     def close(self):
         for subscriber in self.subscribers:
@@ -102,19 +103,31 @@ class KuavoROSBridge:
         self.lifecycle.await_generation()
         self.monitor = FreshnessMonitor(self.config.env, self.settings["max_observation_age_seconds"])
         try:
+            # Task init may precede control-topic readiness. Wait before the
+            # SDK's short connection window and check freshness again on reset.
+            self.monitor.wait_ready(self.settings["observation_timeout_seconds"], self.lifecycle.check_stop)
             # A fresh native environment has fresh observation, interpolation,
             # filter and SDK references after the simulator generation changed.
             with bounded_operation(self.settings["operation_timeout_seconds"]):
                 # Keep a handle even if native initialization raises halfway
                 # through registering ROS subscribers.
                 self.native_env = KuavoSimEnv.__new__(KuavoSimEnv)
-                self.native_env.__init__(self.config)
+                try:
+                    self.native_env.__init__(self.config)
+                except RuntimeError as error:
+                    fault = sdk_initialization_fault(error)
+                    if fault is not None:
+                        raise fault from error
+                    raise
                 observation, _ = self.native_env.reset(seed=seed)
             self.monitor.wait_ready(self.settings["observation_timeout_seconds"], self.lifecycle.check_stop)
             self.check_health()
             return observation
         except BaseException:
-            self._release_native()
+            try:
+                self._release_native()
+            except Exception:
+                logging.getLogger("post_training").exception("Cleanup after native initialization failed")
             raise
 
     def start(self):

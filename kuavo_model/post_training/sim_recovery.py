@@ -15,6 +15,7 @@ from .environments.sim_faults import SimulationFault
 from .environments.sim_parallel_pool import LABEL, cpu_set, inspect_worker, load_runtime, worker_environment
 from .environments.simulation_runtime import argument_parser, checked_owner, docker, source_fingerprint, stop_runtime
 from .tasks.registry import require_simulation
+from .common.parallel import PARALLEL_ENV_COUNTS
 
 
 def creation_options(path, root):
@@ -34,11 +35,11 @@ def creation_options(path, root):
     return options, arguments
 
 
-def rebuild_runtime(root, creation_file, num_envs):
-    """Replace only a verified owned group; retain its files and refresh namespaces."""
+def _checked_group(root, creation_file, num_envs, *, inference_env=None):
+    """Read and validate the entire group before adoption or replacement."""
     root = Path(root).resolve(strict=True)
     options, arguments = creation_options(creation_file, root)
-    owner = checked_owner(root)
+    owner = checked_owner(root, inference_env=inference_env)
     if (not owner.get("complete") or len(owner["workers"]) != num_envs
             or len(options.cpus) != num_envs
             or shlex.split(options.docker_command) != owner["docker_command"]
@@ -71,9 +72,16 @@ def rebuild_runtime(root, creation_file, num_envs):
         if any(key not in command or command[command.index(key) + 1] != value for key, value in expected.items()):
             raise RuntimeError("Native task, robot, workspace or seed settings changed")
         records.append({"container_id": info["Id"], "name": info["Name"], "state": info["State"]})
+    return arguments, owner, records
+
+
+def rebuild_runtime(root, creation_file, num_envs, *, inference_env=None):
+    """Replace only a verified owned group; retain its files and refresh namespaces."""
+    root = Path(root).resolve(strict=True)
+    arguments, owner, records = _checked_group(root, creation_file, num_envs, inference_env=inference_env)
     # Verify the entire group before stopping any member. Save launcher output
     # before removing its small writable layer; never remove images or volumes.
-    stop_runtime(root)
+    stop_runtime(root, inference_env=inference_env)
     for worker in owner["workers"]:
         output = docker(owner["docker_command"], "logs", "--tail", "2000", worker["container_id"])
         (Path(worker["runtime_directory"]) / "container.log").write_text(output + "\n")
@@ -88,17 +96,21 @@ def rebuild_runtime(root, creation_file, num_envs):
     entry = Path(__file__).resolve().parents[1] / "manage_post_training_simulators.py"
     subprocess.run(["taskset", "-c", ",".join(map(str, cpus)), sys.executable, "-B", "-u", str(entry),
                     *arguments], stdin=subprocess.DEVNULL, check=True)
-    current = load_runtime(root / "runtime.json", num_envs)
+    current = load_runtime(root / "runtime.json", num_envs, inference_env=inference_env)
     for worker in current["workers"]:
         inspect_worker(current, worker)
     return {"retired_runtime": str(retired), "runtime_id": current["runtime_id"]}
 
 
 class RecoveryController:
-    def __init__(self, runtime, creation_file, num_envs, *, inference_env=None, max_recoveries=20,
+    def __init__(self, runtime, creation_file, num_envs, *, inference_env=None, reuse_ready=False, max_recoveries=20,
                  max_stalled_recoveries=3, min_free_gib=10.0):
         require_simulation({"inference_env": inference_env}, "Automatic simulator recovery")
-        if (num_envs not in {2, 4} or type(max_recoveries) is not int or max_recoveries < 0
+        self.inference_env = inference_env
+        if type(reuse_ready) is not bool:
+            raise ValueError("reuse_ready must be a boolean")
+        self.reuse_ready = reuse_ready
+        if (num_envs not in PARALLEL_ENV_COUNTS or type(max_recoveries) is not int or max_recoveries < 0
                 or type(max_stalled_recoveries) is not int or max_stalled_recoveries < 1
                 or not math.isfinite(min_free_gib) or min_free_gib < 0):
             raise ValueError("Invalid automatic recovery limits")
@@ -126,22 +138,34 @@ class RecoveryController:
         # Mark ownership before rebuilding, so a partial creation is stopped on
         # CLI exit too. Creation/permission/identity failures are never retried.
         self.managed = True
-        return rebuild_runtime(self.runtime, self.creation_file, self.num_envs)
+        return rebuild_runtime(self.runtime, self.creation_file, self.num_envs, inference_env=self.inference_env)
 
     def prepare(self):
+        if self.reuse_ready:
+            if shutil.disk_usage(self.runtime.parent).free < self.min_free_gib * 1024**3:
+                raise OSError("Insufficient free disk space for simulator training")
+            _, owner, _ = _checked_group(self.runtime, self.creation_file, self.num_envs,
+                                         inference_env=self.inference_env)
+            runtime = load_runtime(self.runtime / "runtime.json", self.num_envs,
+                                   inference_env=self.inference_env)
+            if runtime != owner:
+                raise RuntimeError("Ready runtime differs from its verified owner")
+            for worker in runtime["workers"]:
+                inspect_worker(runtime, worker)
+            self.managed, self.reuse_ready = True, False
+            return {"runtime_id": runtime["runtime_id"], "adopted_ready_runtime": True}
         return self.rebuild()
 
     def close(self):
         if self.managed and (self.runtime / "owner.json").is_file():
-            stop_runtime(self.runtime)
+            stop_runtime(self.runtime, inference_env=self.inference_env)
         self.managed = False
 
 
 def evaluate_after_training(runtime, source, config, experiment, *, inference_env=None, update_index=None):
-    """Run the frozen native suite in environment zero, after freeing the learner."""
-    if inference_env is not None:
-        require_simulation({"inference_env": inference_env}, "Native checkpoint evaluation")
-    runtime = load_runtime(runtime, len(checked_owner(Path(runtime).parent)["workers"]))
+    """Run the frozen suite or a committed checkpoint in an idle environment zero."""
+    owner = checked_owner(Path(runtime).parent, inference_env=inference_env)
+    runtime = load_runtime(runtime, len(owner["workers"]), inference_env=inference_env)
     worker = runtime["workers"][0]
     pid = inspect_worker(runtime, worker)
     directory = Path(experiment) / "evaluations"
@@ -153,7 +177,8 @@ def evaluate_after_training(runtime, source, config, experiment, *, inference_en
     else:
         environment.pop("CUDA_VISIBLE_DEVICES", None)
     namespace = [*runtime["namespace_command"], "--target", str(pid), "--net",
-                 "--setgid", str(os.getgid()), "--setuid", str(os.getuid()), "--", "env", "-u", "PYTHONHOME",
+                 "--setgid", str(os.getgid()), "--setuid", str(os.getuid()), "--", "env",
+                 "-u", "PYTHONHOME", "-u", "ROS_HOSTNAME",
                  *[f"{key}={value}" for key, value in environment.items()]]
     probe = """import socket,sys,time,xmlrpc.client
 socket.setdefaulttimeout(2)

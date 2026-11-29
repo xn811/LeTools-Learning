@@ -63,6 +63,10 @@ class EpisodeLifecycle:
         self.accepted_uri = None
         self.generation_uri = None
         self.pending_reset = False
+        self.reset_acknowledged = False
+        self.retry_reset_uri = None
+        self.last_init_uri = None
+        self.last_init_caller = None
         self.running = False
         self.success_event = threading.Event()
         self.stop_event = threading.Event()
@@ -103,48 +107,112 @@ class EpisodeLifecycle:
         caller = (getattr(request, "_connection_header", None) or {}).get("callerid")
         uri = self.service_uri(self.settings["reset_service"])
         with self.lock:
-            valid = (self.pending_reset and caller == self.settings["expected_simulator_node"]
-                     and uri is not None and uri != self.previous_uri)
+            self.last_init_uri, self.last_init_caller = uri, caller
+            expected = caller == self.settings["expected_simulator_node"] and uri is not None
+            valid = self.pending_reset and expected and uri != self.previous_uri
             if valid:
                 self.accepted_uri = uri
+            elif self.pending_reset and expected and uri == self.previous_uri:
+                # Native task startup clears reset_evt before announcing init.
+                # An early acknowledged reset can therefore be lost. Re-arm
+                # from the main thread only after this exact generation is
+                # known to have passed that startup clear; never accept it.
+                self.retry_reset_uri = uri
         return TriggerResponse(success=bool(valid),
                                message="new generation accepted" if valid else "stale/unexpected simulator init")
+
+    def _invoke_reset(self, uri, timeout=None):
+        with self.lock:
+            self.reset_acknowledged = False
+        try:
+            with bounded_operation(self.settings["operation_timeout_seconds"] if timeout is None else timeout):
+                if self.service_uri(self.settings["reset_service"]) != uri:
+                    raise SimulationFault("Task1 reset generation changed before reset RPC",
+                                          "generation_changed", operation="reset")
+                response = self.rospy.ServiceProxy(self.settings["reset_service"], self.Trigger)()
+        except TimeoutError as error:
+            self.check_stop()
+            raise SimulationFault(f"Task1 reset RPC exceeded its deadline: {error}",
+                                  "reset_service_unavailable", operation="reset") from error
+        # Remote handler errors and negative replies are not assumed transient.
+        if not response.success:
+            raise RuntimeError(f"Simulator reset failed: {response.message}")
+        with self.lock:
+            self.reset_acknowledged = True
 
     def request_reset(self, respect_stop=True):
         if respect_stop:
             self.check_stop()
         self.detach_success()
         timeout = self.settings["operation_timeout_seconds"]
-        self.rospy.wait_for_service(self.settings["reset_service"], timeout=timeout)
+        try:
+            self.rospy.wait_for_service(self.settings["reset_service"], timeout=timeout)
+        except self.rospy.ROSException as error:
+            self.check_stop()
+            raise SimulationFault(f"Task1 reset service did not become available: {error}",
+                                  "reset_service_unavailable", operation="reset") from error
         uri = self.service_uri(self.settings["reset_service"])
         if not uri:
-            raise RuntimeError("Cannot identify the task1 reset service")
+            raise SimulationFault("Cannot identify the task1 reset service after readiness wait",
+                                  "reset_service_unavailable", operation="reset")
         if self.generation_uri is not None and uri != self.generation_uri:
             raise RuntimeError("Simulator generation changed unexpectedly; refusing to reset another owner")
         with self.lock:
             self.previous_uri, self.accepted_uri = uri, None
             self.pending_reset = True
-        with bounded_operation(timeout):
-            response = self.rospy.ServiceProxy(self.settings["reset_service"], self.Trigger)()
-        if not response.success:
-            raise RuntimeError(f"Simulator reset failed: {response.message}")
+            self.reset_acknowledged = False
+            self.retry_reset_uri = None
+        self._invoke_reset(uri)
         self.generation_uri = None
 
     def await_generation(self):
         if not self.pending_reset:
             self.request_reset()
         deadline = time.monotonic() + self.settings["init_timeout_seconds"]
+        retried = set()
+        retry_error = None
         while time.monotonic() < deadline:
             self.check_stop()
             with self.lock:
                 accepted = self.accepted_uri
-            if accepted and self.service_uri(self.settings["reset_service"]) == accepted:
+                retry = self.retry_reset_uri
+                acknowledged = self.reset_acknowledged
+            current = self.service_uri(self.settings["reset_service"])
+            if accepted and current == accepted:
                 with self.lock:
                     self.pending_reset = False
+                    self.retry_reset_uri = None
                 self.generation_uri = accepted
                 return accepted
+            if acknowledged and retry and retry == current and retry == self.previous_uri and retry not in retried:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                retried.add(retry)
+                with self.lock:
+                    self.retry_reset_uri = None
+                try:
+                    self._invoke_reset(retry, timeout=min(self.settings["operation_timeout_seconds"], remaining))
+                except SimulationFault as error:
+                    if error.code != "generation_changed":
+                        raise
+                    # The original acknowledged reset is already replacing
+                    # this endpoint. Wait for init; never reset its successor.
+                except self.rospy.ServiceException as error:
+                    # A duplicate reset can lose its reply as the old process
+                    # exits. Only a verified fresh init resolves that ambiguity;
+                    # otherwise preserve this exact remote error at the deadline.
+                    retry_error = error
             time.sleep(0.05)
-        raise TimeoutError("No fresh task1 init after reset; keep the external task1 launcher running")
+        if retry_error is not None:
+            raise retry_error
+        with self.lock:
+            progress = {"previous_reset_uri": self.previous_uri, "accepted_reset_uri": self.accepted_uri,
+                        "last_init_uri": self.last_init_uri, "last_init_caller": self.last_init_caller,
+                        "reset_acknowledged": self.reset_acknowledged, "retried_reset_uris": sorted(retried)}
+        progress["current_reset_uri"] = self.service_uri(self.settings["reset_service"])
+        raise SimulationFault(f"No fresh task1 init after reset; handshake={progress}",
+                              "reset_init_timeout", operation="reset")
 
     def assert_generation(self):
         self.check_stop()
@@ -186,6 +254,9 @@ class EpisodeLifecycle:
 
     def close(self):
         self.detach_success()
+        with self.lock:
+            self.pending_reset = False
+            self.reset_acknowledged = False
         for subscriber in self.subscribers:
             subscriber.unregister()
         self.init_service.shutdown()

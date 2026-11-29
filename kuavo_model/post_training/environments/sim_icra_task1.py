@@ -3,6 +3,7 @@
 from .chunk_env import ChunkEnvironment
 from ..rewards.sim_icra_task1 import SimICRATask1Reward
 from ..tasks.registry import require_simulation
+from ..config import algorithm_gamma
 
 
 class SimICRATask1Environment(ChunkEnvironment):
@@ -14,5 +15,5 @@ class SimICRATask1Environment(ChunkEnvironment):
         bridge = KuavoROSBridge(deployment, cfg["environment"])
         super().__init__(
             bridge, adapter.spec, adapter.feature_shapes,
-            SimICRATask1Reward(**cfg["reward"]), cfg["environment"], cfg["ppo"]["gamma"]
+            SimICRATask1Reward(**cfg["reward"]), cfg["environment"], algorithm_gamma(cfg)
         )

@@ -9,6 +9,8 @@ from pathlib import Path
 import signal
 import sys
 
+from .common.parallel import PARALLEL_ENV_COUNTS
+
 
 def main(mode="train"):
     parser = argparse.ArgumentParser(description="LeTools Diffusion PPO and residual SAC")
@@ -23,7 +25,7 @@ def main(mode="train"):
     parser.add_argument("--task-name", help="Registered task, for example icra_task1")
     parser.add_argument("--task-config", help="Optional cloned task YAML; relative paths use --source-repo")
     parser.add_argument("--deploy-config", help="Validated native deploy YAML; relative paths use --source-repo")
-    parser.add_argument("--num-envs", type=int, choices=(1, 2, 4))
+    parser.add_argument("--num-envs", type=int, choices=(1, *PARALLEL_ENV_COUNTS))
     parser.add_argument("--parallel-runtime", help="Simulation-only isolated runtime manifest; relative to --source-repo")
     parser.add_argument("--base-ckpt", help="Full native pretrained_model directory")
     parser.add_argument("--device")
@@ -49,10 +51,10 @@ def main(mode="train"):
     args = parser.parse_args()
     if args.checkpoint_update is not None and not args.checkpoint_manifest:
         parser.error("--checkpoint-update requires --checkpoint-manifest")
-    if args.auto_recover and (mode != "train" or not args.resume or args.continue_from
+    if args.auto_recover and (mode != "train" or args.continue_from
                              or args.check_only or args.export_only or args.checkpoint_manifest
                              or not args.simulator_create_command):
-        parser.error("--auto-recover requires normal --resume training and --simulator-create-command")
+        parser.error("--auto-recover requires normal fresh/resume training and --simulator-create-command")
     if not args.auto_recover and (args.evaluate_after_training or any(value is not None for value in (
             args.simulator_create_command, args.max_recoveries, args.max_stalled_recoveries,
             args.recovery_min_free_gib))):
@@ -97,14 +99,15 @@ def main(mode="train"):
     if args.auto_recover:
         from .sim_recovery import RecoveryController
         if (cfg["checkpointing"]["mode"] != "scheduled" or cfg["environment"]["inference_env"] != "sim"
-                or cfg["environment"]["num_envs"] not in {2, 4}):
-            parser.error("Automatic recovery supports scheduled two/four-environment simulation only")
+                or cfg["environment"]["num_envs"] not in PARALLEL_ENV_COUNTS):
+            parser.error("Automatic recovery requires scheduled two/four-environment simulation")
         creation = Path(args.simulator_create_command).expanduser()
         recovery = RecoveryController(
             Path(cfg["parallel"]["runtime_manifest"]).parent,
             creation if creation.is_absolute() else source / creation,
             cfg["environment"]["num_envs"],
             inference_env=cfg["environment"]["inference_env"],
+            reuse_ready=args.resume is None,
             max_recoveries=args.max_recoveries if args.max_recoveries is not None else 20,
             max_stalled_recoveries=args.max_stalled_recoveries if args.max_stalled_recoveries is not None else 3,
             min_free_gib=args.recovery_min_free_gib if args.recovery_min_free_gib is not None else 10.0,
@@ -142,6 +145,7 @@ def main(mode="train"):
             result = evaluate_after_training(
                 cfg["parallel"]["runtime_manifest"], source,
                 Path(args.config) if Path(args.config).is_absolute() else source / args.config, experiment,
+                inference_env=cfg["environment"]["inference_env"],
             )
             print(f"Checkpoint evaluation result: {result}", flush=True)
     finally:

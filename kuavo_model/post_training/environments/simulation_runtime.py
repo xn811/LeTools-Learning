@@ -12,8 +12,8 @@ import sys
 import time
 import uuid
 
-from .sim_parallel_pool import LABEL, cpu_set
-from ..tasks.registry import require_simulation
+from .sim_parallel_pool import LABEL, cpu_set, runtime_for_mode
+from ..common.parallel import validate_cpu_assignments
 
 
 def write_json(path, value):
@@ -35,8 +35,8 @@ def source_fingerprint(package):
             for path in sorted(paths) if path.is_file()}
 
 
-def inspect_runtime(root):
-    owner = checked_owner(root)
+def inspect_runtime(root, *, inference_env=None):
+    owner = checked_owner(root, inference_env=inference_env)
     if source_fingerprint(Path(owner["source_package"])) != owner["source_fingerprint"]:
         raise RuntimeError("Original native XML/launch inputs changed; inspect source writers")
     for worker in owner["workers"]:
@@ -46,16 +46,16 @@ def inspect_runtime(root):
     print("PASS: owned containers and unchanged original native XML/launch inputs")
 
 
-def checked_owner(root):
+def checked_owner(root, *, inference_env=None):
     value = json.loads((Path(root) / "owner.json").read_text())
-    require_simulation(value, "Owned simulator runtime")
+    value = runtime_for_mode(value, inference_env, context="Owned simulator runtime")
     if value.get("format_version") != 1 or not value.get("runtime_id"):
         raise ValueError("Not an owned simulator runtime")
     return value
 
 
-def stop_runtime(root):
-    owner = checked_owner(root)
+def stop_runtime(root, *, inference_env=None):
+    owner = checked_owner(root, inference_env=inference_env)
     for worker in owner["workers"]:
         information = json.loads(docker(owner["docker_command"], "inspect", worker["container_id"]))[0]
         labels = information["Config"].get("Labels") or {}
@@ -73,18 +73,8 @@ def create_runtime(args):
             or not math.isfinite(args.ready_timeout) or args.ready_timeout <= 0
             or args.seed_stride <= 0):
         raise ValueError("Runtime deadlines and seed stride must be positive and finite")
-    selected = [cpu_set(value) for value in args.cpus]
-    if len(selected) not in {2, 4} or any(len(value) < 3 for value in selected):
-        raise ValueError("Supply two or four disjoint --cpus assignments, each with at least three CPUs")
-    allowed = set(os.sched_getaffinity(0))
-    used = set()
-    for value in selected:
-        if value & used or not value <= allowed:
-            raise ValueError("Simulator CPU assignments overlap or include unavailable CPUs")
-        used.update(value)
-    learner = sorted(allowed - used)
-    if not learner:
-        raise ValueError("Reserve CPU capacity for the learner and ROS RPC workers")
+    selected, learner = validate_cpu_assignments(
+        [cpu_set(value) for value in args.cpus], os.sched_getaffinity(0))
     source = args.simulator_workspace.expanduser().resolve(strict=True)
     script = source / args.deploy_script
     if (not script.is_file() or not script.resolve().is_relative_to(source)
@@ -239,7 +229,10 @@ def argument_parser():
                         help="Enable extra native ROS bags; disabled by default and separate from rollout MP4 video")
     create.add_argument("--ready-timeout", type=float, default=180.0)
     for action in ("inspect", "stop"):
-        commands.add_parser(action).add_argument("--runtime-root", type=Path, required=True)
+        operation = commands.add_parser(action)
+        operation.add_argument("--runtime-root", type=Path, required=True)
+        operation.add_argument("--inference-env", choices=("sim",),
+                               help="Explicit simulation selection for legacy manifests without a mode")
     return parser
 
 
@@ -250,6 +243,6 @@ def main():
     if args.action == "create":
         create_runtime(args)
     elif args.action == "stop":
-        stop_runtime(args.runtime_root)
+        stop_runtime(args.runtime_root, inference_env=args.inference_env)
     else:
-        inspect_runtime(args.runtime_root)
+        inspect_runtime(args.runtime_root, inference_env=args.inference_env)
