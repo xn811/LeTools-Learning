@@ -1,4 +1,4 @@
-"""Strict, small configuration surface for the first GAE/PPO implementation."""
+"""Strict configuration for Diffusion PPO and residual SAC."""
 
 from __future__ import annotations
 
@@ -10,13 +10,28 @@ import re
 import yaml
 
 from .tasks.registry import DEFAULT_INFERENCE_ENV, get_task_registration, resolve_inference_env, resolve_task
+from .common.parallel import PARALLEL_ENV_COUNTS
+from .registry import validate_selection
 
 
 DEFAULTS = {
     "source_repo": None,       # Reserved provenance field in config_resolved.yaml.
+    # Inactive legacy fields remain readable in saved actor and recovery contracts.
     "policy": {"type": "diffusion", "pretrained_path": None, "n_action_steps": None,
-               "freeze_encoder": True, "encoder_lr_scale": 0.1},
-    "rl": {"algorithm": "ppo", "advantage": "gae"},
+               "freeze_encoder": True, "encoder_lr_scale": 0.1,
+               "act_log_std_init": -3.0, "act_log_std_min": -5.0, "act_log_std_max": 1.0},
+    "rl": {"algorithm": "ppo", "advantage": "gae", "residual_rl": False},
+    "residual": {"hidden_dims": [256, 256], "scale": 0.05, "log_std_init": -3.0,
+                 "log_std_min": -5.0, "log_std_max": 1.0, "action_low": None, "action_high": None},
+    "sac": {"gamma": 0.99, "collect_min_env_steps": 512, "batch_size": 64,
+            "replay_capacity": 5000, "learning_starts": 128, "updates_per_transition": 1.0,
+            "actor_update_interval": 1, "actor_lr": 1.0e-4, "critic_lr": 1.0e-4,
+            "temperature_lr": 1.0e-4, "initial_temperature": 0.01,
+            "learn_temperature": True, "target_entropy": None, "tau": 0.005,
+            "max_grad_norm": 10.0, "backup_entropy": True, "actor_q_reduction": "mean",
+            "action_scale": 1.0,
+            "diffusion": {"terminal_std": 0.01, "gradient_checkpointing": True,
+                          "clip_denoised": False, "target_entropy": 0.0}},
     "runtime": {"device": "cuda:0", "seed": 1000},
     "parallel": {"runtime_manifest": None, "worker_timeout_seconds": 240.0},
     "environment": {"inference_env": DEFAULT_INFERENCE_ENV, "task_name": None, "task_config": None,
@@ -75,6 +90,10 @@ def resolve_config(provided: dict, overrides: dict | None = None, source_repo: P
         "environment": task.definition["environment"], "reward": task.definition["reward"],
     })
     cfg = _merge_known(_merge_known(defaults, provided), overrides)
+    if cfg["rl"]["algorithm"] == "sac" and cfg["rl"]["advantage"] in {None, "gae"}:
+        # Switching an existing PPO YAML to SAC does not require removing its
+        # legacy selector. GAE is inactive and absent from the SAC contract.
+        cfg["rl"]["advantage"] = None
     cfg["environment"]["inference_env"] = resolve_inference_env(cfg["environment"]["inference_env"])
     cfg["environment"]["task_config"] = str(task.config_path)
     validate_config(cfg)
@@ -108,6 +127,7 @@ def load_config(path: str | Path, source_repo: Path, overrides: dict | None = No
 
 
 def validate_config(cfg: dict) -> None:
+    validate_selection(cfg)
     schedule = cfg["checkpointing"]
     if schedule["mode"] not in {"legacy", "scheduled"}:
         raise ValueError("checkpointing.mode must be legacy or scheduled")
@@ -149,21 +169,28 @@ def validate_config(cfg: dict) -> None:
     if not isinstance(cfg["training"]["run_name"], str) or not re.fullmatch(
             r"[A-Za-z0-9_.-]+", cfg["training"]["run_name"]):
         raise ValueError("training.run_name must be one simple directory-name component")
-    if cfg["rl"] != {"algorithm": "ppo", "advantage": "gae"}:
-        raise ValueError("v1 implements online PPO with GAE only; IQL and SAC are not implemented")
-    if cfg["policy"]["type"] != "diffusion":
-        raise ValueError("This release requires policy.type: diffusion")
+    if cfg["rl"]["algorithm"] not in {"ppo", "sac"}:
+        raise ValueError("rl.algorithm must be ppo or sac")
+    if type(cfg["rl"]["residual_rl"]) is not bool:
+        raise ValueError("rl.residual_rl must be a YAML boolean")
+    if cfg["rl"]["algorithm"] == "ppo" and cfg["rl"]["advantage"] != "gae":
+        raise ValueError("PPO requires advantage: gae")
+    if cfg["rl"]["algorithm"] == "sac" and cfg["rl"]["advantage"] is not None:
+        raise ValueError("SAC uses replay and Q targets; set rl.advantage: null or omit it")
+    _validate_extensions(cfg)
     env = cfg["environment"]
     get_task_registration(env["inference_env"], env["task_name"])
-    if type(env["num_envs"]) is not int or env["num_envs"] not in {1, 2, 4}:
+    if type(env["num_envs"]) is not int or env["num_envs"] not in (1, *PARALLEL_ENV_COUNTS):
         raise ValueError("environment.num_envs must be 1, 2 or 4")
+    if cfg["rl"]["algorithm"] == "sac" and env["num_envs"] != 4:
+        raise ValueError("Residual SAC requires four parallel simulation environments")
     if env["num_envs"] > 1 and resolve_inference_env(env["inference_env"]) != "sim":
-        raise ValueError("The two/four-environment backend is simulation-only")
+        raise ValueError("The parallel environment backend is simulation-only")
     manifest = cfg["parallel"]["runtime_manifest"]
     if manifest is not None and (not isinstance(manifest, str) or not manifest.strip()):
         raise ValueError("parallel.runtime_manifest must be null or a nonempty path")
     if (env["num_envs"] > 1) != bool(manifest):
-        raise ValueError("Two/four environments require an isolated parallel.runtime_manifest; single environment requires null")
+        raise ValueError("Parallel environments require an isolated parallel.runtime_manifest; single environment requires null")
     timeout = cfg["parallel"]["worker_timeout_seconds"]
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("parallel.worker_timeout_seconds must be positive and finite")
@@ -228,3 +255,63 @@ def validate_config(cfg: dict) -> None:
                 raise ValueError(f"environment.{key} must be an absolute ROS name")
         if len({env[key] for key in ros_names}) != len(ros_names):
             raise ValueError("Task ROS service/topic/node names must be distinct")
+
+
+def algorithm_gamma(cfg):
+    return cfg[cfg["rl"]["algorithm"]]["gamma"]
+
+
+def _validate_extensions(cfg):
+    def number(value, name, *, positive=False):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+        if positive and value <= 0:
+            raise ValueError(f"{name} must be positive")
+
+    def vector(value, name, positive=False):
+        values = value if isinstance(value, list) else [value]
+        if not values:
+            raise ValueError(f"{name} must be nonempty")
+        for item in values:
+            number(item, name, positive=positive)
+
+    for section, prefix in ((cfg["residual"], "residual"), (cfg["policy"], "policy")):
+        start, low, high = (("log_std_init", "log_std_min", "log_std_max") if prefix == "residual"
+                            else ("act_log_std_init", "act_log_std_min", "act_log_std_max"))
+        for key in (start, low, high):
+            number(section[key], f"{prefix}.{key}")
+        if not -20 <= section[low] <= section[start] <= section[high] <= 5:
+            raise ValueError(f"{prefix}: log std must satisfy -20 <= min <= init <= max <= 5")
+    residual = cfg["residual"]
+    if not residual["hidden_dims"] or any(type(size) is not int or size <= 0 for size in residual["hidden_dims"]):
+        raise ValueError("residual.hidden_dims must contain positive integers")
+    vector(residual["scale"], "residual.scale", True)
+    if (residual["action_low"] is None) != (residual["action_high"] is None):
+        raise ValueError("Residual action bounds must be provided together")
+    for key in ("action_low", "action_high"):
+        if residual[key] is not None:
+            vector(residual[key], f"residual.{key}")
+    sac = cfg["sac"]
+    for key in ("collect_min_env_steps", "batch_size", "replay_capacity", "learning_starts", "actor_update_interval"):
+        if type(sac[key]) is not int or sac[key] <= 0:
+            raise ValueError(f"sac.{key} must be a positive integer")
+    if sac["learning_starts"] > sac["replay_capacity"]:
+        raise ValueError("sac.learning_starts exceeds replay_capacity")
+    for key in ("gamma", "updates_per_transition", "actor_lr", "critic_lr", "temperature_lr",
+                "initial_temperature", "max_grad_norm", "tau"):
+        number(sac[key], f"sac.{key}", positive=True)
+    if sac["gamma"] > 1 or sac["tau"] > 1:
+        raise ValueError("sac.gamma and sac.tau must be in (0,1]")
+    for key in ("backup_entropy", "learn_temperature"):
+        if type(sac[key]) is not bool:
+            raise ValueError(f"sac.{key} must be a YAML boolean")
+    if sac["actor_q_reduction"] not in {"mean", "min"}:
+        raise ValueError("sac.actor_q_reduction must be mean or min")
+    if sac["target_entropy"] is not None:
+        number(sac["target_entropy"], "sac.target_entropy")
+    vector(sac["action_scale"], "sac.action_scale", True)
+    number(sac["diffusion"]["terminal_std"], "sac.diffusion.terminal_std", positive=True)
+    number(sac["diffusion"]["target_entropy"], "sac.diffusion.target_entropy")
+    for key in ("gradient_checkpointing", "clip_denoised"):
+        if type(sac["diffusion"][key]) is not bool:
+            raise ValueError(f"sac.diffusion.{key} must be a YAML boolean")

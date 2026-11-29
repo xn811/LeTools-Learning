@@ -1,4 +1,4 @@
-"""End-to-end Linux workflow: base actor -> online GAE/PPO -> native checkpoint."""
+"""Linux Diffusion PPO and residual SAC training, recovery and deployment export."""
 
 from __future__ import annotations
 
@@ -15,12 +15,11 @@ import torch
 import yaml
 
 from .algorithms.ppo.rollout_buffer import RolloutBuffer
-from .algorithms.ppo.trainer import PPOTrainer
-from .checkpoints.exporter import export_native_checkpoint, save_training_state, update_last_pointer
+from .algorithms.factory import create_training_components
+from .checkpoints.exporter import save_training_state, update_last_pointer
+from .checkpoints.bundle import export_and_validate
 from .checkpoints.loader import checkpoint_update_index, fingerprint
 from .checkpoints.schedule import CheckpointSchedule
-from .checkpoints.validator import validate_roundtrip, validate_structure
-from .common.critics import ValueCritic
 from .common.metrics import MetricLogger, write_json
 from .common.optimization import restore_rng, rng_state, seed_everything
 from .common.transitions import Transition
@@ -47,10 +46,7 @@ class PostTrainingWorkspace:
         seed_everything(cfg["runtime"]["seed"])
         self.adapter, objective = create_policy_and_objective(cfg)
         self.deployment = self.task.load_and_validate_deployment(cfg, self.adapter.spec)
-        self.critic = ValueCritic(
-            self.adapter, cfg["critic"]["hidden_dims"], cfg["critic"]["freeze_encoder"]
-        )
-        self.trainer = PPOTrainer(self.adapter, self.critic, objective, cfg)
+        self.critic, self.trainer = create_training_components(cfg, self.adapter, objective)
         self.base_fingerprint = fingerprint(self.adapter.checkpoint)
         self.update_index = 0
         self.total_env_steps = 0
@@ -67,14 +63,25 @@ class PostTrainingWorkspace:
 
     def semantic_contract(self):
         policy = {k: v for k, v in self.cfg["policy"].items() if k != "pretrained_path"}
+        if policy["type"] == "diffusion":
+            policy = {k: v for k, v in policy.items() if not k.startswith("act_log_std_")}
         environment = {k: v for k, v in self.cfg["environment"].items() if k not in {"deploy_config", "task_config"}}
-        return {
-            "policy": policy, "rl": self.cfg["rl"], "ppo": self.cfg["ppo"],
+        rl = dict(self.cfg["rl"])
+        if not rl["residual_rl"]:
+            rl.pop("residual_rl")  # Preserve the old direct-PPO recovery contract.
+        contract = {
+            "policy": policy, "rl": rl,
             "critic": self.cfg["critic"], "reward": self.cfg["reward"],
             "environment": environment, "deployment": asdict(self.deployment.env),
             "task_definition": self.task.definition,
             "action_spec": asdict(self.adapter.spec),
         }
+        contract[self.cfg["rl"]["algorithm"]] = self.cfg[self.cfg["rl"]["algorithm"]]
+        if self.cfg["rl"]["residual_rl"]:
+            contract["residual"] = self.cfg["residual"]
+        if self.cfg["rl"]["algorithm"] == "sac":
+            contract["entropy_kind"] = self.adapter.entropy_kind
+        return contract
 
     @torch.no_grad()
     def preflight(self):
@@ -84,6 +91,16 @@ class PostTrainingWorkspace:
                 from .common.rollout_video import ffmpeg_executable
                 ffmpeg_executable()
             observation = synthetic_history(self.adapter)
+            if self.cfg["rl"]["algorithm"] == "sac":
+                return {"policy_type": self.adapter.spec.policy_type, "algorithm": "sac",
+                        "residual_rl": self.cfg["rl"]["residual_rl"],
+                        "inference_env": self.task.inference_env, "task_name": self.task.task_name,
+                        "action_spec": asdict(self.adapter.spec), "capabilities": asdict(self.adapter.capabilities),
+                        "actor_trainable_parameters": sum(p.numel() for p in self.trainer.actor_parameters),
+                        "critic_trainable_parameters": sum(p.numel() for p in self.trainer.critic_parameters),
+                        "ros_connected": False, "num_envs": self.cfg["environment"]["num_envs"],
+                        "checkpointing": self.cfg["checkpointing"],
+                        **self.trainer.preflight(observation)}
             sample = self.adapter.sample_for_rollout(observation)
             if not torch.isfinite(sample.env_actions).all() or not torch.isfinite(sample.old_log_prob).all():
                 raise FloatingPointError("Policy probe produced a nonfinite action/log probability")
@@ -188,11 +205,13 @@ class PostTrainingWorkspace:
         if state["base_fingerprint"] != self.base_fingerprint:
             raise ValueError("Resume base checkpoint or native processors changed")
         if state["semantic_contract"] != self.semantic_contract():
-            raise ValueError("Resume changed model, PPO, reward, control or environment semantics")
+            raise ValueError("Resume changed model, algorithm, reward, control or environment semantics")
         if self.restored_schedule and state.get("checkpoint_schedule") != self.restored_schedule.identity():
             raise ValueError("Training state belongs to a different scheduled experiment")
         if new_phase and state.get("checkpoint_schedule") != schedule.identity():
             raise ValueError("Parent training state belongs to a different scheduled experiment")
+        if hasattr(self.trainer, "bind_storage"):
+            self.trainer.bind_storage(Path(path).resolve().parents[3])
         self.trainer.load_state_dict(state["trainer"])
         for key, value in state["counters"].items():
             setattr(self, key, int(value))
@@ -213,6 +232,9 @@ class PostTrainingWorkspace:
         if fingerprint(self.adapter.checkpoint) != self.base_fingerprint:
             raise RuntimeError("Source checkpoint/processors changed during online training")
         directory = self.checkpoint_schedule.directory if self.checkpoint_schedule else self.run_dir / "checkpoints"
+        experiment_root = self.checkpoint_schedule.root if self.checkpoint_schedule else self.run_dir
+        if hasattr(self.trainer, "bind_storage"):
+            self.trainer.bind_storage(experiment_root)
         root = directory / f"{self.update_index:06d}"
         if root.exists():
             raise FileExistsError(root)
@@ -220,17 +242,17 @@ class PostTrainingWorkspace:
         # state saving. Numeric-directory fallback must not select failed exports.
         pending = root.parent / (".pending_" + root.name + "_" + uuid.uuid4().hex[:8])
         pending.mkdir(parents=True)
-        bundle = export_native_checkpoint(
+        bundle, result = export_and_validate(
             self.adapter, pending / "pretrained_model",
             {"update_index": self.update_index, "total_env_steps": self.total_env_steps,
              "inference_env": self.task.inference_env, "task_name": self.task.task_name,
-             "advantage": "gae", "base_fingerprint": self.base_fingerprint,
-             "diffusion_logprob_scope": self.cfg["ppo"]["diffusion_logprob_scope"],
+             "algorithm": self.cfg["rl"]["algorithm"], "residual_rl": self.cfg["rl"]["residual_rl"],
+             "advantage": self.cfg["rl"]["advantage"], "base_fingerprint": self.base_fingerprint,
+             "diffusion_logprob_scope": (self.cfg["ppo"]["diffusion_logprob_scope"]
+                                         if self.cfg["rl"]["algorithm"] == "ppo" and not self.cfg["rl"]["residual_rl"] else None),
              **(self.checkpoint_schedule.metadata(self.update_index) if self.checkpoint_schedule else {}),
-             **(metadata or {})},
+             **(metadata or {})}, self.last_observation, experiment_root / "assets",
         )
-        validate_structure(self.adapter, bundle)
-        result = validate_roundtrip(self.adapter, bundle, self.last_observation)
         write_json(pending / "validation.json", result)
         save_training_state(pending / "training_state/state.pt", {
             "format_version": 1, "resume_allowed": True,
@@ -241,6 +263,8 @@ class PostTrainingWorkspace:
             "best_score": self.best_score,
             "checkpoint_schedule": self.checkpoint_schedule.identity() if self.checkpoint_schedule else None,
         })
+        if hasattr(self.trainer, "save_replay_manifest"):
+            self.trainer.save_replay_manifest(pending / "training_state")
         pending.rename(root)
         # The complete numeric directory is already committed even if pointer
         # publication or subsequent pruning is interrupted.
@@ -249,6 +273,8 @@ class PostTrainingWorkspace:
             self.checkpoint_schedule.publish()
         else:
             update_last_pointer(root.parent, root)
+        if hasattr(self.trainer, "prune_storage"):
+            self.trainer.prune_storage(experiment_root)
         self.logger.record("checkpoint", path=str(root / "pretrained_model"), **result)
         return root
 
@@ -288,6 +314,8 @@ class PostTrainingWorkspace:
             report = recorder.close(
                 phase=phase, episode=episode, env_id=0, policy_version=self.update_index,
                 policy_version_scope="current_workspace_update_counter",
+                algorithm=self.cfg["rl"]["algorithm"], residual_rl=self.cfg["rl"]["residual_rl"],
+                policy_kind=getattr(self.adapter, "bundle_kind", self.adapter.spec.policy_type),
                 source_checkpoint=str(self.adapter.checkpoint), episode_failed=error is not None,
                 source_checkpoint_update_index=checkpoint_update_index(self.adapter.checkpoint),
                 episode_error=error, success=bool(result and result.info["success"]),
@@ -302,6 +330,9 @@ class PostTrainingWorkspace:
             logging.getLogger("post_training").exception("Rollout video finalization failed")
 
     def collect_rollout(self, environment):
+        if self.cfg["rl"]["algorithm"] == "sac":
+            from .algorithms.sac.sim_parallel_collector import collect
+            return collect(self, environment)
         if self.cfg["environment"]["num_envs"] > 1:
             from .algorithms.ppo.sim_parallel_collector import collect_parallel
             return collect_parallel(self, environment)
@@ -427,7 +458,8 @@ class PostTrainingWorkspace:
                        "policy_rng_seed": seed,
                        "inference_env": self.task.inference_env, "task_name": self.task.task_name,
                        "simulator_seed_controlled": False if self.task.inference_env == "sim" else None,
-                       "policy_mode": "native DDPM"}
+                       "policy_mode": getattr(self.adapter, "bundle_kind", self.adapter.spec.policy_type),
+                       "algorithm": self.cfg["rl"]["algorithm"], "residual_rl": self.cfg["rl"]["residual_rl"]}
             self.logger.record("evaluation", update_index=self.update_index, **summary)
             return summary
         finally:
@@ -478,7 +510,7 @@ class PostTrainingWorkspace:
             raise ValueError("Automatic simulator recovery requires scheduled checkpoints")
         probe = self.preflight()
         resumed_from = str(self.resume(resume)) if resume else None
-        self.create_run("ppo")
+        self.create_run(self.cfg["rl"]["algorithm"])
         self.logger.record("preflight", resumed_from=resumed_from, **probe)
         environment = None
         try:
@@ -491,7 +523,7 @@ class PostTrainingWorkspace:
                 self.update_index += 1
                 summary = self.trainer.update(rollout, self.update_index)
                 self.logger.record(
-                    "ppo_update", update_index=self.update_index, total_env_steps=self.total_env_steps, **summary
+                    self.cfg["rl"]["algorithm"] + "_update", update_index=self.update_index, total_env_steps=self.total_env_steps, **summary
                 )
                 if self.cfg["training"]["save_rollouts"]:
                     save_training_state(
@@ -540,7 +572,7 @@ class PostTrainingWorkspace:
         probe = self.preflight()
         supplied = continue_from or resume
         resumed_from = str(self.resume(supplied, new_phase=bool(continue_from))) if supplied else None
-        self.create_run("ppo")
+        self.create_run(self.cfg["rl"]["algorithm"])
         if self.restored_schedule:
             self.checkpoint_schedule = self.restored_schedule
             (self.run_dir / "checkpoints").symlink_to(self.checkpoint_schedule.directory, target_is_directory=True)
@@ -610,7 +642,7 @@ class PostTrainingWorkspace:
                     self.last_observation = synthetic_history(self.adapter)
                     self.checkpoint_schedule.publish()
                     self.run_dir = self.logger = None
-                    self.create_run("ppo")
+                    self.create_run(self.cfg["rl"]["algorithm"])
                     (self.run_dir / "checkpoints").symlink_to(self.checkpoint_schedule.directory, target_is_directory=True)
                     (self.run_dir / "evaluation_checkpoints.json").symlink_to(self.checkpoint_schedule.manifest)
                     self.logger.record("automatic_recovery_restored", previous_attempt=str(previous_run),
@@ -623,7 +655,7 @@ class PostTrainingWorkspace:
                 stage = "update"
                 self.update_index += 1
                 summary = self.trainer.update(rollout, self.update_index)
-                self.logger.record("ppo_update", update_index=self.update_index,
+                self.logger.record(self.cfg["rl"]["algorithm"] + "_update", update_index=self.update_index,
                                    total_env_steps=self.total_env_steps, **summary)
                 if self.cfg["training"]["save_rollouts"]:
                     stage = "checkpoint"

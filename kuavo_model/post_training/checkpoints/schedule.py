@@ -172,6 +172,7 @@ class CheckpointSchedule:
                 "recovery_every_updates": self.recovery_every_updates}
 
     def records(self):
+        from .bundle import committed_bundle_valid
         records = []
         for path in sorted(self.directory.iterdir()):
             if not path.name.isdigit():
@@ -187,8 +188,7 @@ class CheckpointSchedule:
                     or metadata.get("evaluation_checkpoint") != self.pinned(index)
                     or index < self.start_update or index > self.target_update
                     or not self.valid_recovery_interval(interval) or (index - self.start_update) % interval
-                    or validation.get("native_roundtrip") != "passed"
-                    or not (path / "pretrained_model/model.safetensors").is_file()):
+                    or not committed_bundle_valid(path / "pretrained_model", validation)):
                 raise RuntimeError(f"Invalid committed scheduled checkpoint: {path}")
             records.append({"update_index": index, "total_env_steps": metadata["total_env_steps"],
                             "pretrained_path": str(path / "pretrained_model"),

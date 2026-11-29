@@ -11,11 +11,13 @@ import sys
 
 
 def main(mode="train"):
-    parser = argparse.ArgumentParser(description="LeTools native Diffusion online GAE-PPO")
+    parser = argparse.ArgumentParser(description="LeTools Diffusion PPO and residual SAC")
     parser.add_argument("--config", required=True, help="Post-training YAML")
     parser.add_argument("--source-repo", help="LeTools checkout; otherwise locate it in ancestors")
     parser.add_argument("--policy", choices=("diffusion",))
-    parser.add_argument("--rl-algorithm", choices=("ppo",))
+    parser.add_argument("--rl-algorithm", choices=("ppo", "sac"))
+    parser.add_argument("--residual-rl", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable/disable a separate trainable residual over the frozen native policy")
     parser.add_argument("--inference-env", choices=("real", "sim"),
                         help="Task mode; YAML/CLI must explicitly select sim, otherwise defaults to real")
     parser.add_argument("--task-name", help="Registered task, for example icra_task1")
@@ -74,7 +76,7 @@ def main(mode="train"):
         return
     overrides = {
         "policy": {"type": args.policy, "pretrained_path": args.base_ckpt},
-        "rl": {"algorithm": args.rl_algorithm},
+        "rl": {"algorithm": args.rl_algorithm, "residual_rl": args.residual_rl},
         "environment": {"inference_env": args.inference_env, "task_name": args.task_name,
                         "task_config": args.task_config, "deploy_config": args.deploy_config, "num_envs": args.num_envs},
         "parallel": {"runtime_manifest": args.parallel_runtime},
