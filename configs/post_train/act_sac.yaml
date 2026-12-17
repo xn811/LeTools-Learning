@@ -1,0 +1,63 @@
+base:
+  type: act
+  checkpoint: /path/to/act/checkpoints/last/pretrained_model
+  device: cuda
+
+policy:
+  type: sac
+  actor_lr: 0.000003
+  critic_lr: 0.0003
+  initial_std: 0.05
+  gamma: 0.99  # Per executed control step.
+  temperature_lr: 0.0003
+  temperature_init: 0.01
+  target_entropy: -0.5  # Nats per action scalar in a complete chunk.
+  tau: 0.005
+  critic_hidden_dims: [256, 256]
+  grad_clip_norm: 0.5
+  replay_capacity: 4096  # Action chunks.
+  warmup_chunks: 100
+  updates_per_chunk: 1
+  actor_state_sampling: success_only  # Use all for standard SAC state sampling.
+  eval_episodes: 10  # Deterministic attempts per evaluation checkpoint.
+  minibatch_size: 16
+  min_steps_per_update: 2048  # Executed control steps, rounded up to a complete episode.
+  updates: 500
+  checkpoint_every_updates: 25
+
+env:
+  backend: sim
+  max_episode_steps: 500
+  max_episode_duration_s: 200  # Wall-clock limit after execution starts.
+  ready_timeout_s: 120
+  success_reward: 1.0
+  failure_reward: 0.0
+  # Optional overrides on top of configs/deploy/total/deploy_total.yaml.
+  sim:
+    deploy:
+      platform_type: "4pro"
+      eef_type: rq2f85
+      image_size: [640, 480]  # RGB resize [width, height].
+    bag_topic_aliases: {}  # canonical converter topic -> live topic (same units/type)
+  real:
+    deploy:
+      platform_type: "4pro"
+      eef_type: qiangnao
+      image_size: [848, 480]  # RGB resize [width, height], enforced by the real deploy loader.
+    episode_topic: /kuavo/post_train/episode
+    event_topic: /kuavo/post_train/event
+    bag_topic_aliases: {}
+
+output_root: outputs/post_train
+seed: 1000
+
+# Sim-only automatic deployment, success recording and ACT refit.
+# The collect/refit commands also accept manually selected real recordings.
+data_augmentation:
+  enabled: false
+  after_actor_updates: null
+  rollout_episodes: 500  # Attempts, not a required number of successes.
+  output_root: outputs/post_train/augmentation
+  expert_dataset: null
+  act_steps: 10000
+  sample_drop: 0

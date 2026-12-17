@@ -25,19 +25,19 @@ def main() -> None:
         command.add_argument("--checkpoint", type=Path, help="Override base.checkpoint")
     train_parser = commands.choices["train"]
     train_parser.add_argument(
-        "--rollouts", type=Path, help="Learn from a recorded on-policy batch"
+        "--rollouts", type=Path, help="Learn one round from a recorded PPO or SAC batch"
     )
     train_parser.add_argument(
         "--resume",
         action="store_true",
-        help="Restore PPO training state from the checkpoint",
+        help="Restore the latest complete recovery from a run or an explicit legacy checkpoint",
     )
     collect_parser = commands.choices["collect"]
-    collect_parser.add_argument("--mode", choices=("ppo", "act"), required=True)
+    collect_parser.add_argument("--mode", choices=("ppo", "sac", "act"), required=True)
     collect_parser.add_argument(
         "--episodes",
         type=int,
-        help="Episode count (required for ACT; PPO defaults to its control-step budget)",
+        help="Episode count (required for ACT; PPO/SAC default to one round's control-step budget)",
     )
     refit_parser = commands.choices["refit"]
     refit_parser.add_argument(
@@ -47,7 +47,7 @@ def main() -> None:
     args = parser.parse_args()
     settings = load_settings(args.config)
     source = (
-        (args.checkpoint or Path(settings.base["checkpoint"])).expanduser().resolve()
+        (args.checkpoint or Path(settings.base["checkpoint"])).expanduser().absolute()
     )
     expert = None
     if args.command == "refit":
@@ -61,6 +61,8 @@ def main() -> None:
             parser.error("--episodes must be positive")
         if args.mode == "act" and args.episodes is None:
             parser.error("collect --mode act requires --episodes")
+        if args.mode != "act" and args.mode != settings.algorithm:
+            parser.error(f"collect --mode {args.mode} requires policy.type={args.mode}")
     _add_lerobot_path()
     from . import runner
 
@@ -87,7 +89,7 @@ def main() -> None:
             directory,
             mode=args.mode,
             episodes=args.episodes,
-            start_episode=len(state["consumed_episodes"]) if state is not None else 0,
+            start_episode=runner.episode_offset(state),
         )
         print(directory)
     else:

@@ -11,9 +11,88 @@ from __future__ import annotations
 
 import math
 import random
+from copy import deepcopy
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from lerobot.utils.constants import OBS_STATE
+from torch import nn
+from torch.distributions import Normal
+
+from .act import ACT_ENSEMBLE, NativeACT, ensemble_features, validate_ensemble_context
+
+
+class ACTActor(NativeACT):
+    state_file = "post_train_state.pt"
+
+    def __init__(self, checkpoint: Path, device: str, initial_std: float):
+        super().__init__(checkpoint, device)
+        self.log_std = nn.Parameter(
+            torch.full(
+                (self.action_dim,), initial_std, device=self.native.config.device
+            ).log()
+        )
+
+    def distribution(self, batch: dict) -> Normal:
+        return Normal(self.action_mean(batch), self._action_std())
+
+    def _action_std(self) -> torch.Tensor:
+        return self.log_std.clamp(-6.0, 0.0).exp()
+
+    @torch.no_grad()
+    def action_entropy(self) -> float:
+        """Joint entropy of one normalized action vector."""
+        scale = self._action_std()
+        return Normal(torch.zeros_like(scale), scale).entropy().sum().item()
+
+    @torch.no_grad()
+    def sample(self, observation: dict, deterministic: bool = False):
+        mean = self.rollout_mean(self.prepare([observation]))
+        distribution = Normal(mean, self._action_std())
+        action = distribution.mean if deterministic else distribution.sample()
+        old_logprob = distribution.log_prob(action).sum(-1)
+        physical = self.postprocess(action).squeeze(0).detach().cpu().numpy()
+        return physical, action[0].cpu(), old_logprob[0].cpu()
+
+    def evaluate_actions(
+        self, batch: dict, actions: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        distribution = self.distribution(batch)
+        per_step = distribution.log_prob(actions).sum(-1)
+        return per_step.masked_fill(~mask, 0).sum(-1)
+
+
+class ACTValue(nn.Module):
+    """Independent critic initialized from the ACT visual backbone."""
+
+    def __init__(self, actor: ACTActor):
+        super().__init__()
+        self.images = actor.images
+        self.backbone = deepcopy(actor.native.model.backbone).requires_grad_(True)
+        visual_size = actor.native.model.encoder_img_feat_input_proj.in_channels
+        state_size = actor.native.config.robot_state_feature.shape[0]
+        self.history_steps, history_width = actor.ensemble_shape
+        features = visual_size * len(self.images) + state_size
+        features += self.history_steps * history_width
+        self.head = nn.Sequential(
+            nn.Linear(features, 256),
+            nn.Tanh(),
+            nn.Linear(256, 1),
+        )
+        self.to(actor.log_std.device)
+
+    def forward(self, batch: dict) -> torch.Tensor:
+        visual = [
+            self.backbone(batch[name])["feature_map"].mean(dim=(-2, -1))
+            for name in self.images
+        ]
+        features = [
+            *visual,
+            batch[OBS_STATE],
+            *ensemble_features(batch, self.history_steps),
+        ]
+        return self.head(torch.cat(features, dim=-1)).squeeze(-1)
 
 
 def chunk_gae(rewards, durations, values, gamma, gae_lambda, terminated):
@@ -51,6 +130,7 @@ class OnlinePPO:
     def __init__(self, actor, critic, config):
         self.actor = actor.eval()
         self.critic = critic
+        self.consumed_episodes = []
         self.config = config
         self.device = next(actor.parameters()).device
         self.actor_parameters = [
@@ -60,7 +140,7 @@ class OnlinePPO:
             self.actor_parameters, lr=float(config["actor_lr"])
         )
         self.critic_optimizer = torch.optim.Adam(
-            critic.parameters(), lr=float(config["critic_lr"])
+            self.critic.parameters(), lr=float(config["critic_lr"])
         )
 
     def logprob(self, observations, transitions):
@@ -103,6 +183,11 @@ class OnlinePPO:
         observations = [item.observation for item in transitions] + [
             episode.final_observation
         ]
+        if self.actor.ensemble_shape[0]:
+            for observation in observations:
+                validate_ensemble_context(
+                    observation.get(ACT_ENSEMBLE), self.actor.ensemble_shape
+                )
         values = []
         size = self.config["minibatch_size"]
         for indices in _batches(range(len(observations)), size):
@@ -137,6 +222,31 @@ class OnlinePPO:
             float(self.config["gae_lambda"]),
             episode.outcome != "timeout",
         )
+
+    @property
+    def episodes_seen(self) -> int:
+        return len(self.consumed_episodes)
+
+    def update(self, episodes) -> dict:
+        ids = [episode.episode_id for episode in episodes]
+        if len(set(ids)) != len(ids) or set(ids).intersection(self.consumed_episodes):
+            raise ValueError(
+                "This checkpoint has already consumed at least one rollout in the batch"
+            )
+        metrics = train_online_ppo(self, episodes)
+        self.consumed_episodes.extend(ids)
+        return metrics
+
+    def checkpoint_state(self, directory: Path) -> dict:
+        return {
+            "consumed_episodes": self.consumed_episodes,
+            "log_std": self.actor.log_std.detach().cpu(),
+            "learner": self.state_dict(),
+        }
+
+    def restore_checkpoint(self, state: dict, directory: Path) -> None:
+        self.consumed_episodes = list(state["consumed_episodes"])
+        self.load_state_dict(state["learner"])
 
     def state_dict(self):
         return {

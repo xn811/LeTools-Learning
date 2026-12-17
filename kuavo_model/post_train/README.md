@@ -1,9 +1,12 @@
 # Kuavo ACT post-training
 
-The same entry point runs simulation and real-robot post-training. Select
-`env.backend` in [act_ppo.yaml](../../configs/post_train/act_ppo.yaml). Set the
-checkpoint and that backend's Kuavo platform, hand, camera and ROS parameters.
-Use a checkpoint trained for the same observation and action contract.
+The same entry point runs PPO and SAC in simulation and on the real robot.
+Select the algorithm with [act_ppo.yaml](../../configs/post_train/act_ppo.yaml)
+or [act_sac.yaml](../../configs/post_train/act_sac.yaml), then set `env.backend`
+and `base.checkpoint`. The shipped profiles resize RGB to 640 × 480 in simulation
+and 848 × 480 on the real robot. Startup checks each camera against the ACT
+checkpoint's input shape. Use a checkpoint trained for the selected observation
+and action contract.
 
 ## Set up the training host
 
@@ -26,7 +29,7 @@ python -m kuavo_model.post_train train --resume --checkpoint /path/to/checkpoint
 ```
 
 `--config` precedes the subcommand. The default is
-`configs/post_train/act_ppo.yaml`. Each PPO round collects at least 2048
+`configs/post_train/act_ppo.yaml`. Each online round collects at least 2048
 executed control steps from complete episodes. An action chunk contributes its
 actual number of executed steps. The episode that reaches the threshold runs to
 completion before the update.
@@ -37,14 +40,24 @@ The default per-episode limits for both backends are 500 executed steps and
 is checked between control calls. The ready timeout covers the preceding
 task reset and readiness phase.
 
-The default budget is 500 rounds, cumulative on resume. Every 25 rounds the
-runner saves an evaluation checkpoint. It also saves at the end of training,
-when returning a standalone PPO update to its caller, and before starting
-automatic augmentation. `checkpoints/last` points to the latest saved checkpoint.
-Each checkpoint includes a native ACT `pretrained_model` and a separate
-`post_train_state.pt` with the critic, exploration scale and optimizer states.
+The default budget is 500 rounds, cumulative on resume. Each completed round
+commits a native ACT export and the optimizer, counters, RNG and algorithm
+state. `checkpoints/last` and `checkpoints/previous` point to the two latest
+full recoveries. The first round has only `last`. At each 25-round evaluation
+interval, `checkpoints/update_*` keeps the deployable ACT weights. SAC evaluates
+those weights after the round commits.
 
-`updates.jsonl` records one row per PPO round. `epoch_losses` contains the mean
+Pass the run directory or its `checkpoints/last` path to `train --resume`
+to continue the same run. Resume verifies the commit and uses the latest
+complete recovery. If that recovery is damaged, it tries the preceding one.
+For a legacy full checkpoint, pass its path explicitly to resume into a new
+run. The older PPO and SAC training state formats are still supported.
+
+### PPO
+
+PPO uses `post_train_state.pt` for the critic, exploration scale and optimizer
+states. Resume with the YAML used for the original environment contract.
+`updates.jsonl` records one row per round. `epoch_losses` contains the mean
 minibatch losses for each epoch, with a null Actor loss when no Actor minibatch
 was updated. `mean_episode_return` averages the undiscounted return of complete
 rollouts, and `success_rate` is the fraction of those rollouts that succeeded.
@@ -66,9 +79,13 @@ and its objects is complete. Outcomes belong to the active episode.
 
 Rollouts sample the normal ACT action prefix with Gaussian exploration in
 model action space. The execution length comes from the ACT checkpoint
-(`n_action_steps: 100` with the LeTools default). PPO requires the LeTools
-default `temporal_ensemble_coeff: null`. The PPO ratio uses the saved sampled
-actions and old log-probabilities over the actually executed prefix. The critic
+(`n_action_steps: 100` with the LeTools default). A checkpoint with native
+temporal ensembling executes one action per observation. PPO applies Gaussian
+exploration to the fused ACT mean and stores the pending predictions and counts
+before each decision. During optimization it recomputes the current mean from
+the saved history and the current ACT prediction. The value network also sees
+that history. The PPO ratio uses the saved sampled actions and old
+log-probabilities over the actually executed prefix. The critic
 sees every valid completed episode. PPO applies the actor loss only to
 successful episodes, which conditions the update on the observed task outcome.
 The CVAE encoder remains frozen during this stage.
@@ -83,6 +100,67 @@ batch. Use the resulting checkpoint for the next collection and pass
 python -m kuavo_model.post_train collect --mode ppo
 python -m kuavo_model.post_train train --rollouts /path/to/ppo_rollouts
 ```
+
+### SAC
+
+```bash
+python -m kuavo_model.post_train --config configs/post_train/act_sac.yaml check
+python -m kuavo_model.post_train --config configs/post_train/act_sac.yaml train
+python -m kuavo_model.post_train --config configs/post_train/act_sac.yaml train \
+  --resume --checkpoint /path/to/checkpoints/last
+```
+
+SAC fine-tunes the ACT action mean and keeps the CVAE encoder frozen during
+online training. It samples a reparameterized tanh Gaussian centered on the ACT
+prediction in bounded action coordinates. When the checkpoint enables native
+temporal ensembling, SAC executes one action per observation and uses the
+checkpoint's full prediction horizon and coefficient. Each episode resets the
+ensemble. Replay carries the pending native predictions and counts. The actor
+fuses its current differentiable prediction with that recorded context, and
+the Q networks condition on the pending predictions and counts. Deterministic
+evaluation uses the original ACT temporal ensembler. The two Q heads train on all valid
+replay. The actor and temperature sample states from successful episodes with
+`actor_state_sampling: success_only`. Use `all` for full replay state sampling.
+Each action plan is stored with its executed rewards. For a block of `k` steps,
+the target discounts each reward by its step index and bootstraps with
+`gamma ** k`. Failure and success terminate the target. Step and wall-clock
+timeouts bootstrap from the final observation.
+
+Actor optimization, TD targets, temperature and entropy logging all use the
+same tanh-corrected log probability averaged over the action steps and
+dimensions. The default target entropy is -0.5 nats per action scalar, with
+initial temperature 0.01. Every 25 rounds the runner exports the native ACT and
+runs 10 deterministic evaluation attempts by default. These attempts go to
+`evaluations.jsonl`, separately from training and replay. Each completed attempt
+has a per-seed result alongside the evaluation export. Resume finishes any
+missing attempts for the saved round before collecting more training data.
+The recorded seed is the value passed to environment reset. The simulator
+task controls scene resets.
+
+To collect SAC rollouts separately and use them for one training round:
+
+```bash
+python -m kuavo_model.post_train --config configs/post_train/act_sac.yaml collect --mode sac
+python -m kuavo_model.post_train --config configs/post_train/act_sac.yaml train \
+  --rollouts /path/to/sac_rollouts
+```
+
+The recorded batch must meet the round's control-step budget. A standalone SAC
+round that reaches the evaluation interval opens the configured backend for
+evaluation. SAC accepts rollouts from multiple actor versions with the same
+backend, observation, action and processor contract. Episode IDs are checked
+against previous imports. Online and recorded batches contribute to the same
+warmup and update counters on resume. The first 100 action chunks fill replay.
+After warmup, each additional chunk schedules one gradient update by default.
+
+SAC checkpoints store the twin Q networks, target networks, temperature,
+optimizers, counters and replay index in `sac_state.pt`. The neighboring
+`replay/` contains the indexed episode files. Keep the whole checkpoint when
+moving or resuming a run. Replay keeps 4096 active chunks by default and stores
+shared block-boundary observations once per episode. Episode files referenced
+by either of the two full recovery points remain available through their
+snapshots. Periodic evaluation exports contain the deployable model and
+evaluation records.
 
 ## Refit ACT on successful deployment recordings
 
@@ -112,4 +190,6 @@ To automate this only in simulation, enable `data_augmentation`, set
 first reached trigger the online run exports ACT, collects the configured
 number of deterministic attempts with those weights, and uses that same
 checkpoint to initialize supervised ACT refit with a new optimizer. The
-resulting checkpoint can start a new PPO run.
+resulting checkpoint can initialize another PPO or SAC run. Use the same
+algorithm YAML before the `collect` or `refit` command to select its backend and
+camera profile.

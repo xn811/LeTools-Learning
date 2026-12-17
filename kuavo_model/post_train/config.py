@@ -21,6 +21,10 @@ class Settings:
     seed: int
 
     @property
+    def algorithm(self) -> str:
+        return self.policy["type"]
+
+    @property
     def backend(self) -> str:
         return self.env["backend"]
 
@@ -40,8 +44,8 @@ def load_settings(path: Path) -> Settings:
     base, policy, env, augmentation = (
         raw[key] for key in ("base", "policy", "env", "data_augmentation")
     )
-    if base.get("type") != "act" or policy.get("type") != "ppo":
-        raise ValueError("This release supports base.type=act and policy.type=ppo")
+    if base.get("type") != "act" or policy.get("type") not in {"ppo", "sac"}:
+        raise ValueError("post_train requires base.type=act and policy.type=ppo or sac")
     if env.get("backend") not in {"sim", "real"}:
         raise ValueError("env.backend must be sim or real")
     for key in ("max_episode_steps", "ready_timeout_s"):
@@ -52,23 +56,25 @@ def load_settings(path: Path) -> Settings:
         "min_steps_per_update",
         "updates",
         "checkpoint_every_updates",
-        "epochs",
         "minibatch_size",
     ):
         _positive_int(policy.get(key), f"policy.{key}")
     for key in ("sim", "real"):
         if not isinstance(env.get(key, {}).get("deploy"), dict):
             raise ValueError(f"env.{key}.deploy must be a mapping")
-    for key in ("gamma", "gae_lambda"):
-        if not 0 < float(policy[key]) <= 1:
-            raise ValueError(f"policy.{key} must be in (0, 1]")
-    for key in ("actor_lr", "critic_lr", "initial_std", "clip_ratio", "target_kl"):
-        if not 0 < float(policy[key]) < float("inf"):
-            raise ValueError(f"policy.{key} must be finite and positive")
+    _probability(policy["gamma"], "policy.gamma")
+    for key in ("actor_lr", "critic_lr", "initial_std"):
+        _positive_float(policy[key], f"policy.{key}")
     if not math.exp(-6.0) <= float(policy["initial_std"]) <= 1:
         raise ValueError("policy.initial_std must be between exp(-6) and 1")
-    if not 0 < float(policy["clip_ratio"]) < 1:
-        raise ValueError("policy.clip_ratio must be in (0, 1)")
+    if policy["type"] == "ppo":
+        _positive_int(policy.get("epochs"), "policy.epochs")
+        _probability(policy["gae_lambda"], "policy.gae_lambda")
+        _positive_float(policy["target_kl"], "policy.target_kl")
+        if not 0 < float(policy["clip_ratio"]) < 1:
+            raise ValueError("policy.clip_ratio must be in (0, 1)")
+    else:
+        _validate_sac(policy)
     for key in ("success_reward", "failure_reward"):
         if not math.isfinite(float(env[key])):
             raise ValueError(f"env.{key} must be finite")
@@ -110,3 +116,37 @@ def load_settings(path: Path) -> Settings:
 def _positive_int(value: Any, label: str) -> None:
     if type(value) is not int or value < 1:
         raise ValueError(f"{label} must be a positive integer")
+
+
+def _positive_float(value: Any, label: str) -> None:
+    if not 0 < float(value) < float("inf"):
+        raise ValueError(f"{label} must be finite and positive")
+
+
+def _probability(value: Any, label: str) -> None:
+    if not 0 < float(value) <= 1:
+        raise ValueError(f"{label} must be in (0, 1]")
+
+
+def _validate_sac(policy: dict) -> None:
+    for key in (
+        "replay_capacity",
+        "warmup_chunks",
+        "updates_per_chunk",
+        "eval_episodes",
+    ):
+        _positive_int(policy.get(key), f"policy.{key}")
+    for key in ("temperature_lr", "temperature_init", "grad_clip_norm"):
+        _positive_float(policy[key], f"policy.{key}")
+    _probability(policy["tau"], "policy.tau")
+    if not math.isfinite(float(policy["target_entropy"])):
+        raise ValueError("policy.target_entropy must be finite")
+    if policy["actor_state_sampling"] not in {"success_only", "all"}:
+        raise ValueError("policy.actor_state_sampling must be success_only or all")
+    if policy["warmup_chunks"] > policy["replay_capacity"]:
+        raise ValueError("policy.warmup_chunks exceeds policy.replay_capacity")
+    hidden_dims = policy.get("critic_hidden_dims")
+    if not isinstance(hidden_dims, list) or not hidden_dims:
+        raise ValueError("policy.critic_hidden_dims must be a nonempty list")
+    for size in hidden_dims:
+        _positive_int(size, "policy.critic_hidden_dims entry")

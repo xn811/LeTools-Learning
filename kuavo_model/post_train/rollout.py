@@ -23,10 +23,17 @@ class Transition:
 
 
 @dataclass
+class SACTransition:
+    observation: dict
+    actions: object
+    rewards: list[float]
+
+
+@dataclass
 class Episode:
     episode_id: str
     outcome: str
-    transitions: list[Transition]
+    transitions: list[Transition | SACTransition]
     final_observation: dict
 
     @property
@@ -75,7 +82,12 @@ class KuavoRollout:
                 break
         return observation, rewards, outcome
 
-    def run_episode(self, actor, seed: int, recorder=None) -> Episode | None:
+    def run_episode(
+        self, actor, seed: int, recorder=None, *, mode: str = "ppo"
+    ) -> Episode | None:
+        if mode not in {"ppo", "sac", "act"}:
+            raise ValueError(f"Unknown rollout mode {mode}")
+        deterministic = recorder is not None or mode == "act"
         episode_id = uuid4().hex
         outcome = Outcome("abort", "incomplete episode")
         transitions = []
@@ -85,6 +97,7 @@ class KuavoRollout:
                 outcome = event
                 return None
             raw, _ = self.env.reset(seed=seed)
+            actor.reset_episode()
             observation = actor.snapshot(raw)
             if recorder is not None:
                 recorder.start(episode_id)
@@ -98,9 +111,12 @@ class KuavoRollout:
                 if event := self.backend.poll(deadline):
                     outcome = event
                     break
-                actions, sampled, old = actor.sample(
-                    observation, deterministic=recorder is not None
-                )
+                if deterministic:
+                    actions = actor.deterministic_action(observation)
+                elif mode == "sac":
+                    actions, sampled = actor.sample(observation)
+                else:
+                    actions, sampled, old = actor.sample(observation)
                 expected_shape = (actor.exec_steps, actor.action_dim)
                 if actions.shape != expected_shape or not np.isfinite(actions).all():
                     raise ValueError(
@@ -108,13 +124,20 @@ class KuavoRollout:
                     )
                 raw, rewards, event = self.execute(actions, raw, deadline)
                 if rewards:
-                    used = len(rewards)
-                    if recorder is None:
-                        transitions.append(
-                            Transition(
-                                observation, sampled, float(old[:used].sum()), rewards
+                    if not deterministic:
+                        if mode == "sac":
+                            transitions.append(
+                                SACTransition(observation, sampled, rewards)
                             )
-                        )
+                        else:
+                            transitions.append(
+                                Transition(
+                                    observation,
+                                    sampled,
+                                    float(old[: len(rewards)].sum()),
+                                    rewards,
+                                )
+                            )
                     observation = actor.snapshot(raw)
                 if event:
                     outcome = event
@@ -202,6 +225,29 @@ def validate_act_environment(cfg, actor) -> None:
             )
 
 
+def joint_action_bounds(cfg) -> tuple[np.ndarray, np.ndarray]:
+    """Kuavo joint commands place each gripper after its seven arm joints."""
+    limits = cfg.env.limits
+    arm_indices = {"left": (0,), "right": (1,), "both": (0, 1)}
+    low, high = (
+        np.asarray(
+            [
+                value
+                for arm in arm_indices[cfg.env.which_arm]
+                for value in (
+                    *limits["joint_q"][side][7 * arm : 7 * (arm + 1)],
+                    limits["gripper"][side][arm],
+                )
+            ],
+            dtype=np.float64,
+        )
+        for side in ("min", "max")
+    )
+    if not np.isfinite([low, high]).all() or np.any(low >= high):
+        raise ValueError("SAC requires finite, strictly ordered Kuavo action bounds")
+    return low, high
+
+
 def open_rollout(settings: Settings, actor) -> KuavoRollout:
     import rospy
 
@@ -225,6 +271,14 @@ def open_rollout(settings: Settings, actor) -> KuavoRollout:
             raise ValueError(
                 f"ACT action size {actor.action_dim} disagrees with {env.action_space}"
             )
+        if settings.algorithm == "sac":
+            low, high = actor.action_bounds
+            if not np.array_equal(low, env.action_space.low) or not np.array_equal(
+                high, env.action_space.high
+            ):
+                raise ValueError(
+                    "SAC action bounds disagree with the Kuavo environment"
+                )
         profile = recording_profile(
             cfg, actor, settings.data_augmentation["sample_drop"]
         )
