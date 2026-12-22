@@ -1,0 +1,23 @@
+# 训练时的动作采样参数与部署时的 AR(1) 独立。
+training:
+  seed: 1000
+  batch_size: 16
+  gamma: 0.99
+  tau: 0.005
+  critic_hidden_dims: [256, 256]
+  critic_lr: 0.0003
+  actor_lr: 1.0e-08
+  temperature_lr: 0.0003
+  temperature_init: 0.01
+  target_entropy: 0.0
+  grad_clip_norm: 0.5
+  arm_std_rad: 0.00025
+  gripper_std: 0.005
+  arm_std_range_rad: [1.0e-05, 0.001]
+  gripper_std_range: [0.001, 0.025]
+  arm_noise_cap_rad: 0.0005
+  gripper_noise_cap: 0.01
+  critic_utd: 0.25
+  critic_steps_per_actor_step: 2
+  arm_reference_deg: 0.25
+  gripper_reference: 0.05

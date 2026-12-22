@@ -1,0 +1,4 @@
+# Additional dependencies after the standard LeTools environment setup.
+PyYAML>=6.0
+Pillow>=9.1
+imageio-ffmpeg>=0.4.9

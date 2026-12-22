@@ -1,0 +1,5 @@
+# 使用本机已验证的配置，全部为弧度。空值禁止启动。
+# 两个数组均按左臂 J1–J7、右臂 J1–J7 排列。
+joint_delta_limits: null       # 长度 14，10 Hz 下的单步指令变化上限
+tracking_error_limits: null    # 长度 14，指令与反馈的偏差上限
+startup_max_deviation: null    # 单个正数，首个目标与当前姿态的最大偏差

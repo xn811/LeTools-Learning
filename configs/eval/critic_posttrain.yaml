@@ -1,0 +1,10 @@
+task: evaluate
+evaluation:
+  checkpoint: /path/to/checkpoints/round_001
+  base_checkpoint: /path/to/base/pretrained_model
+  device: cuda:0
+  output_dir: outputs/posttrain/critic
+  episode_dirs: []  # 填单局目录，可多选，允许 invalid
+  dataset_dirs: []  # 填批次目录，递归读取完整记录
+  save_video: true
+  save_trace: true

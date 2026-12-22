@@ -1,0 +1,35 @@
+task: train
+policy:
+  type: act
+  base_checkpoint: /path/to/base/pretrained_model  # 冻结参考权重
+  initial_checkpoint: null  # 新一轮起点，指向已有阶段 checkpoint
+dataset:
+  root: /path/to/posttrain_dataset
+  warmup_dirs: [warmup]
+  replay_dirs: [warmup, round_001]
+  new_dirs: [round_001]
+training:
+  stage: full  # smoke | warmup | joint | full
+  resume: null  # 中断恢复，指向 checkpoints/last 或指定恢复点
+  output_dir: outputs/posttrain
+  job_name: act_sac
+  device: cuda:0
+  seed: 1000
+  batch_size: 16
+  critic_utd: 0.25
+  critic_steps_per_actor_step: 2
+  actor_lr: 1.0e-8
+  critic_lr: 0.0003
+  act_loss_weight: 1.0
+  log_interval: 100
+  save_interval: 500
+replay:
+  sampling: uniform  # uniform | new_only | mixed
+  budget_source: all  # all | new
+  new_ratio: 0.5
+evaluation:
+  enabled: true
+  num_success: 5
+  num_failure: 5
+  save_video: true
+  save_trace: true

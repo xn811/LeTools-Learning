@@ -1,0 +1,26 @@
+task: rollout
+env:
+  platform_type: "4pro"
+  ros_rate: 10
+  image_size: [848, 480]
+inference:
+  pretrained_path: /path/to/pretrained_model
+  go_bag_path: /path/to/start.bag
+  task_prompt: "robot manipulation"
+  device: cuda:0
+  max_episode_steps: 200
+  safety_enabled: true
+  safety_config: configs/deploy/safety_posttrain.yaml
+# 可选右手指令阶段发布，填写 topic 和 close_threshold
+grasp_phase: null
+post_train:
+  record: false
+  zero_noise: true
+  dataset_root: /path/to/posttrain_dataset
+  output_name: act_rollout
+  exploration:
+    ar1_rho: 0.95
+    arm_std_rad: 0.01
+    arm_max_abs_rad: 0.01
+    gripper_std: 0.005
+    gripper_max_abs: 0.01
