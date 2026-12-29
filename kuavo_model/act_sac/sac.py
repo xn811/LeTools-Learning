@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from kuavo_data.posttrain.dataset import (
     ARMS,
     GRIP,
+    EpisodeProgress,
     bundle_fingerprints,
 )
 from kuavo_deploy.utils.policy_loader_posttrain import load_native_policy_bundle
@@ -288,11 +289,15 @@ class Update(CriticInputs):
 
 
 @torch.no_grad()
-def collect_base_plans(actor, replay):
+def collect_base_plans(actor, episodes):
+    replay = actor.replay
     worst = 0.0
+    checked = 0
     plans = {}
-    for ep in replay.episodes:
+    progress = EpisodeProgress("Replaying Base ACT", len(episodes))
+    for ep in episodes:
         same_policy = ep.identity["behavior_sha256"] == replay.fingerprints["model.safetensors"]
+        checked += int(same_policy)
         for i in range(0, len(ep.steps), replay.horizon):
             rows = ep.steps[i : i + replay.horizon]
             # Hold the behavior history fixed when comparing two candidate plans.
@@ -303,14 +308,15 @@ def collect_base_plans(actor, replay):
             )
             plans[rows[0].origin] = plan.cpu()
             predicted = plan[: len(rows)]
-            logged = torch.as_tensor(np.stack([row.mean for row in rows]), device=actor.device)
             if not torch.isfinite(predicted).all():
                 raise ValueError(f"{ep.folder}: non-finite recreated Base plan")
             if same_policy:
+                logged = torch.as_tensor(np.stack([row.mean for row in rows]), device=actor.device)
                 worst = max(worst, float((predicted - logged).abs().max()))
+        progress.advance(len(ep.steps))
     if not math.isfinite(worst) or worst > 0.001:
         raise ValueError(f"Native ACT replay mean differs from the recorded mean: max_abs={worst:.7g}")
-    return plans, worst
+    return plans, worst, checked
 
 
 @torch.no_grad()

@@ -17,6 +17,18 @@ class Stage:
     sampling: str
     ratio: float
 
+    def success_episodes(self):
+        # Reference plans and Actor sampling must cover the same complete episodes.
+        return [ep for ep in self.replay.episodes if ep.outcome == "success"]
+
+    def success_batches(self, rng, size):
+        # Uniform over transitions from successful episodes, including intermediate rewards of zero.
+        pool = [(step, None) for ep in self.success_episodes() for step in ep.steps]
+        if not pool:
+            raise ValueError("Success-only Actor needs at least one successful episode")
+        while True:
+            yield rng.sample(pool, size) if len(pool) >= size else rng.choices(pool, k=size)
+
     def batches(self, rng, size, smoke):
         all_rows = []
         new = []
@@ -93,6 +105,8 @@ def stages(cfg):
         low, high = t[limits]
         if not 0 < low <= t[key] <= high < math.inf:
             raise ValueError(f"Invalid {key} or {limits}")
+    if type(opt.get("actor_success_only", False)) is not bool:
+        raise ValueError("replay.actor_success_only must be a YAML boolean")
     if opt["sampling"] not in ("uniform", "new_only", "mixed") or opt["budget_source"] not in ("all", "new"):
         raise ValueError("Invalid replay options")
     if policy["initial_checkpoint"] and (t["resume"] or stage != "joint"):
@@ -144,6 +158,11 @@ def stages(cfg):
         if p.budget < 1:
             raise ValueError("No updates budgeted. Check critic_utd and dataset size.")
         count = p.budget // t["critic_steps_per_actor_step"] if p.name == "joint" else 0
+        if p.name == "joint" and opt.get("actor_success_only"):
+            eligible_steps = sum(len(ep.steps) for ep in p.success_episodes())
+            print(f"Actor success only, available transitions={eligible_steps}")
+            if not eligible_steps:
+                raise ValueError("No successful episodes for Actor. Check replay_dirs.")
         if p.name == "joint" and not count:
             raise ValueError("Joint budget too small for one Actor step")
         print(

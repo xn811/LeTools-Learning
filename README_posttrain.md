@@ -35,7 +35,7 @@ python kuavo_model/posttrain.py --config configs/train/posttrain/act_sac.yaml
 python kuavo_model/posttrain.py --config configs/eval/critic_posttrain.yaml
 ```
 
-任一命令末尾追加 `--dry-run` 可检查配置和输入文件。训练还会逐帧读取记录并打印预算。检查期间不加载网络、不启动 ROS、不发送动作、不生成训练结果。检查通过后移除该参数执行。
+任一命令末尾追加 `--dry-run` 可检查配置和输入文件。训练和评测会检查所选记录的初始观测和每步动作后的观测，包括末帧，训练还会打印更新预算。检查期间不加载网络、不启动 ROS、不发送动作、不生成训练结果。检查通过后移除该参数执行。
 
 入口按 YAML 顶层 `task` 分发，允许复制配置并另存为自定义文件名。部署和训练分别先读 [部署完整配置](configs/deploy/total/deploy_act_posttrain_total.yaml) 和 [训练完整配置](configs/train/posttrain/total/act_sac_total.yaml)，再按字段合并所选 YAML。同名列表整体替换。
 
@@ -143,12 +143,13 @@ dataset:
   replay_dirs: [warmup, round_001]
   new_dirs: [round_001]
 replay:
+  actor_success_only: true
   sampling: uniform
   budget_source: all
   new_ratio: 0.5
 ```
 
-- `smoke` 只读取 `warmup_dirs`，默认做 2 步 MC、2 步 TD(0)、1 步 Actor 和温度更新，再导出并重载验证。该输出用于检查链路。
+- `smoke` 只读取 `warmup_dirs`，默认做 2 步 MC、4 步 TD(0)、1 步 Actor 和温度更新，再导出并重载验证。该输出用于检查链路。
 - `warmup` 用完整轨迹从后往前计算折扣回报，仅更新双 Q Critic 与目标网络。默认 γ 为 0.99。
 - `full` 先预热，再从预热结果启动一次 `joint`。只有一批数据时将 `replay_dirs` 也填成 `[warmup]`。
 - `joint` 从 `policy.initial_checkpoint` 指向的阶段目录继续，读取 Critic、目标网络和优化器。若起点为已完成的联合轮次，也恢复 Actor、温度和优化器。要训下一轮，设置对应的批次目录，并将起点设为上一轮的 `round_001/` 等阶段目录。
@@ -163,9 +164,19 @@ replay:
 | `budget_source: all` | 按本阶段可采样总步数计算预算 |
 | `budget_source: new` | 联合阶段只按新增步数计算预算，采样仍由 `sampling` 决定 |
 
-默认 batch size 为 16，Critic 更新次数为 `floor(控制步数 × critic_utd)`，默认 UTD 为 0.25。每 `critic_steps_per_actor_step` 次 Critic 更新后用同一批样本更新一次 Actor 和温度，默认间隔为 2。成功和失败均参与训练。采样不会跨局拼接下一步。
+默认 batch size 为 16，Critic 更新次数为 `floor(控制步数 × critic_utd)`，默认 UTD 为 0.25。联合训练每 `critic_steps_per_actor_step` 次 Critic 更新后更新一次 Actor 和温度，默认间隔为 4。例如 10,000 步有效数据对应 2,500 次 Critic 和 625 次 Actor 更新。
+
+- Critic 按上表采样，成功局和失败局均可参与。下一步始终来自同一局。
+- 默认 `replay.actor_success_only: true`。Actor、ACT Loss 和温度更新共用单独抽取的成功样本。在本轮 Replay 的所有成功局中按控制步均匀采样，包括即时奖励为 0 的中间步。`mixed` 的新旧比例仅用于 Critic。成功步数不足一个 batch 时有放回采样。没有成功局时可单独做 MC 预热，包含联合训练的任务会在更新前提示错误。
+- 设为 `false` 时，Actor 与温度更新复用当次 Critic 的 batch。开关不改变更新预算。无效局不参与训练。
 
 ### 5.2 更新顺序
+
+正式训练在构建 Replay 时检查记录结构、动作、终止信息及模型兼容性，按需读取和检查观测。未读到的坏帧可能不会暴露，需要全量检查时使用 `--dry-run`。MC 预热加载 Base ACT 用于预处理和初始化视觉骨干，跳过全量动作重推理和动作均值复现检查。
+
+联合训练开始前，冻结的 Base ACT 为 ACT Loss 生成参考动作。默认开启 `replay.actor_success_only`，只重算成功局，关闭后重算本轮 Replay 的全部有效局。两种模式都保留原始动作队列或时序融合历史，Critic 的采样范围和更新预算不变。
+
+日志 `BASE_REPLAY` 显示重推理范围、选中局数与步数、跳过步数和生成的计划数。动作均值复现检查只覆盖选中且采集权重与 Base 相同的局，数量见 `base_matched_episodes`。没有匹配局时显示 `max_abs_error n/a`，仍会生成参考动作。
 
 1. Critic 输入当前三路图像、状态、实际下发动作和队列或融合上下文。预热目标为本局实际折扣回报。
 2. 联合阶段采用单步 TD(0)。末步目标等于奖励。其余步用下一观测、记录的计划来源及偏移或融合历史，按当前 Actor 构造下一候选动作，使用目标双 Q 的较小值和相对熵修正计算目标。更新两路 Q 后软更新目标网络。
@@ -185,19 +196,25 @@ replay:
 │   │   ├── training_state.pt
 │   │   ├── pretrained_model/
 │   │   ├── rollout.yaml
-│   │   └── critic_review/
-│   ├── recovery/
+│   │   └── critic_review/   # 可选，启用自动评测后生成
+│   ├── recovery/            # 可选，定期保存的中间恢复点
 │   └── last
 └── result.json
 ```
 
-默认每 100 步打印平均损失和剩余时间，每 500 步保存恢复点。阶段完成后另存完整结果。`last` 指向最近完整写入的 checkpoint。中断后将 `training.resume` 设为该路径，清空 `policy.initial_checkpoint`，保持训练设置和数据一致。恢复到新输出目录，原目录保留。
+构建 Replay、全量检查观测和重算 Base 参考动作时分别显示进度。训练在启动或恢复后的第 1 步、每 `log_interval` 步（默认 100）及阶段末步打印本窗口平均损失和预计剩余时间。第 1 步单独统计，默认第 100 步显示第 2 至 100 步的均值。
+
+每个阶段均保存最终 checkpoint。`training.save_interval` 按本阶段 Critic 更新次数计，默认 1,000,000。要只保存阶段最终结果，将它设为大于阶段预算的正整数。若训练中断且本阶段没有中间恢复点，需要从该阶段起点重新训练。`full` 已完成预热时可以从 `checkpoints/warmup` 启动 `joint`。
+
+需要定期保存时可设为 500。`checkpoints/last` 指向最近完整写入的 checkpoint，训练期间可能指向中间恢复点。恢复时将 `training.resume` 设为对应恢复点路径，清空 `policy.initial_checkpoint`，保持训练设置和数据一致。旧版恢复点缺少成功采样开关，恢复旧训练时显式设置 `replay.actor_success_only: false` 并沿用旧更新比例。恢复到新输出目录，原目录保留。
 
 联合阶段导出原生 ACT 并严格重载，复查前两局各至多两步。使用导出的 `rollout.yaml` 前补齐本机 startbag、保护配置与采集路径。仅预热不会导出新 Actor。旧版已完成的 MC 训练目录需要保留 `warmup_manifest.json`、`report.json`、`training_state.pt` 及联合轮次的 `pretrained_model/`，旧版未保存的动作限位等信息需要人工确认。
 
 ## 6. Critic 可视化
 
-自动评测在预热、联合阶段完成后运行。通过训练 YAML 的 `evaluation.enabled` 控制，按 `num_success` 和 `num_failure` 最多各取指定局数，默认各 5 局。数据不足时按实际数量生成。自动评测使用本阶段训练记录，只反映这些轨迹上的估值。
+默认关闭自动评测。手动评测时优先将 `checkpoint` 填为训练结束时 `RESULT` 输出的最终阶段目录。预热选 `checkpoints/warmup`，联合训练选对应的 `checkpoints/round_001` 等目录。也可指定中间恢复点。需要检查泛化时，选择未加入训练的记录。
+
+将训练 YAML 的 `evaluation.enabled` 设为 `true` 后，预热和联合训练各自在阶段完成时自动评测。按 `num_success` 和 `num_failure` 最多各取指定局数，默认各 5 局。数据不足时按实际数量生成。自动评测使用本阶段训练记录，只反映这些轨迹上的估值。正式评测对每个 checkpoint 只解码一次每步的当前观测，计算 Q 和生成视频共用图像，仅在保存视频时缓存当前一局的相机缩略图。
 
 手动查看在 [critic_posttrain.yaml](configs/eval/critic_posttrain.yaml) 中填写：
 

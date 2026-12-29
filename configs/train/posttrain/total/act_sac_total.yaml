@@ -18,6 +18,14 @@ training:
   arm_noise_cap_rad: 0.0005
   gripper_noise_cap: 0.01
   critic_utd: 0.25
-  critic_steps_per_actor_step: 2
+  critic_steps_per_actor_step: 4
+  log_interval: 100
+  save_interval: 1000000
   arm_reference_deg: 0.25
   gripper_reference: 0.05
+
+replay:
+  actor_success_only: true
+
+evaluation:
+  enabled: false

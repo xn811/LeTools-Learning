@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from hashlib import file_digest
 from pathlib import Path
@@ -15,6 +16,37 @@ from .recording import SCHEMA, eligible, read_json
 GRIP = [7, 15]
 ARMS = [*range(7), *range(8, 15)]
 EXPERT_SOURCE = "expert_rosbag"
+
+
+def duration(seconds):
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes}分{seconds:02d}秒"
+
+
+class EpisodeProgress:
+    """Report completed episodes and control steps, even on a slow filesystem."""
+
+    def __init__(self, label, total):
+        self.label = label
+        self.total = total
+        self.done = self.steps = 0
+        self.start = self.last = time.monotonic()
+        if total:
+            print(f"{label} 0/{total} episodes", flush=True)
+
+    def advance(self, steps):
+        self.done += 1
+        self.steps += steps
+        now = time.monotonic()
+        if self.done in (1, self.total) or self.done % 10 == 0 or now - self.last >= 15:
+            elapsed = now - self.start
+            remaining = elapsed * (self.total - self.done) / self.done
+            print(
+                f"{self.label} {self.done}/{self.total} episodes steps={self.steps} "
+                f"elapsed={duration(elapsed)} ETA={duration(remaining)}",
+                flush=True,
+            )
+            self.last = now
 
 
 def decode_observation(arrays, shapes, prefix=""):
@@ -158,15 +190,18 @@ class Replay:
         self.prompt = None
         seen = set()
         sources = set()
-        for root in roots:
-            records = review_recordings(root) if review else valid_episodes(root)
-            for folder, record in records:
-                target = folder.resolve(strict=True)
-                if folder.name in seen or target in sources:
-                    raise ValueError(f"Duplicate episode ID: {folder.name}")
-                seen.add(folder.name)
-                sources.add(target)
-                self.episodes.append(self.read_episode(folder, record, review=review))
+        discover = review_recordings if review else valid_episodes
+        records = [item for root in roots for item in discover(root)]
+        progress = EpisodeProgress("Building Replay", len(records))
+        for folder, record in records:
+            target = folder.resolve(strict=True)
+            if folder.name in seen or target in sources:
+                raise ValueError(f"Duplicate episode ID: {folder.name}")
+            seen.add(folder.name)
+            sources.add(target)
+            episode = self.read_episode(folder, record, review=review)
+            self.episodes.append(episode)
+            progress.advance(len(episode.steps))
         self.episodes.sort(key=lambda ep: ep.folder.name.removeprefix(".pending_"))
         if not self.episodes and not review:
             raise ValueError("No complete trainable episodes")
@@ -346,8 +381,12 @@ class Replay:
 
     def observation(self, path):
         prefix = "next." if path.name.startswith("step_") else ""
-        with np.load(path, allow_pickle=False) as data:
-            obs = decode_observation(data, self.shapes, prefix)
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                obs = decode_observation(data, self.shapes, prefix)
+        except Exception as exc:
+            exc.add_note(f"Observation file: {path}")
+            raise
         if any(not np.isfinite(value).all() for value in obs.values()):
             raise ValueError(f"{path}: non-finite observation")
         return obs
@@ -373,7 +412,9 @@ class Replay:
         }
 
     def verify_frames(self):
+        progress = EpisodeProgress("Checking observations", len(self.episodes))
         for episode in self.episodes:
             self.observation(episode.steps[0].current)
             for row in episode.steps:
                 self.observation(row.after)
+            progress.advance(len(episode.steps))

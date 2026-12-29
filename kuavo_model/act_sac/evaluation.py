@@ -20,9 +20,15 @@ def render(actor, critic, inputs, episodes, dest, options):
     with torch.inference_mode():
         for number, ep in enumerate(episodes, 1):
             parts = []
+            # The plot needs the full Q curve. Keep only the resized panels for this episode.
+            panels = []
             for start in range(0, len(ep.steps), 8):
                 rows = ep.steps[start : start + 8]
-                obs = actor.inputs([r.current for r in rows])
+                observations = [actor.replay.observation(r.current) for r in rows]
+                if encoder:
+                    panels.extend(camera_panel(raw) for raw in observations)
+                obs = actor.prepare(observations)
+                del observations
                 actions = inputs.normalized_action(inputs.tensor([r.action for r in rows]))
                 parts.append(critic(obs, actions, inputs.context(rows)).cpu().numpy())
             q = np.concatenate(parts)
@@ -42,7 +48,6 @@ def render(actor, critic, inputs, episodes, dest, options):
             if options["save_trace"]:
                 write_json(dest / (ep.folder.name + ".trace.json"), trace)
             if encoder:
-                panels = (camera_panel(actor.replay.observation(r.current)) for r in ep.steps)
                 encode_video(dest / (ep.folder.name + ".mp4"), panels, trace, encoder)
             print(f"REVIEW {number}/{len(episodes)} {ep.folder.name} {ep.outcome}", flush=True)
 
@@ -78,9 +83,9 @@ def run(cfg, dry_run=False):
     if missing:
         raise ValueError(f"Incomplete episodes: {missing}")
     source, meta = checkpoint.inspect(opt["checkpoint"], replay)
-    replay.verify_frames()
-    print("REVIEW", source, len(replay.episodes), "episodes")
+    print("REVIEW", source, len(replay.episodes), "episodes", flush=True)
     if dry_run:
+        replay.verify_frames()
         return
     import torch
 

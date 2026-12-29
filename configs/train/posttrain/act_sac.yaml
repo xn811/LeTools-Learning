@@ -17,18 +17,19 @@ training:
   seed: 1000
   batch_size: 16
   critic_utd: 0.25
-  critic_steps_per_actor_step: 2
+  critic_steps_per_actor_step: 4
   actor_lr: 1.0e-8
   critic_lr: 0.0003
   act_loss_weight: 1.0
   log_interval: 100
-  save_interval: 500
+  save_interval: 1000000  # 按 Critic 步数计，设为大于阶段预算的值只保存末步
 replay:
+  actor_success_only: true  # Actor 和温度从成功局的全部控制步独立均匀采样
   sampling: uniform  # uniform | new_only | mixed
   budget_source: all  # all | new
   new_ratio: 0.5
 evaluation:
-  enabled: true
+  enabled: false  # 如需在每阶段结束时自动评测，设为 true
   num_success: 5
   num_failure: 5
   save_video: true

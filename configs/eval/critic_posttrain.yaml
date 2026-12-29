@@ -1,6 +1,6 @@
 task: evaluate
 evaluation:
-  checkpoint: /path/to/checkpoints/round_001
+  checkpoint: /path/to/checkpoints/round_001  # 填训练结束时 RESULT 输出的阶段目录，预热填 checkpoints/warmup
   base_checkpoint: /path/to/base/pretrained_model
   device: cuda:0
   output_dir: outputs/posttrain/critic

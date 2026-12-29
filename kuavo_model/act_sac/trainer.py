@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import yaml
 
+from kuavo_data.posttrain.dataset import EpisodeProgress, duration
 from kuavo_data.posttrain.recording import write_json
 
 from . import checkpoint
@@ -22,7 +23,7 @@ def output_dir(root, job):
 
 
 def progress(rows, step, plan, k, elapsed):
-    minutes, seconds = divmod(round(elapsed * (plan.budget - step) / len(rows)), 60)
+    remaining = elapsed * (plan.budget - step) / len(rows)
     fields = []
     for key in ("critic_loss", "actor_loss", "sac_loss", "act_loss", "temperature_loss"):
         values = [x[key] for x in rows if key in x]
@@ -32,7 +33,7 @@ def progress(rows, step, plan, k, elapsed):
         f"{plan.name} Critic steps {step}/{plan.budget}",
         f"Actor {step // k}/{plan.budget // k}" if plan.name == "joint" else "Actor frozen",
         *fields,
-        f"ETA={minutes}分{seconds:02d}秒",
+        f"ETA={duration(remaining)}",
         flush=True,
     )
 
@@ -64,14 +65,32 @@ def optimize(plan, cfg, run, source, meta, resume):
 
     t = cfg["training"]
     joint = plan.name == "joint"
+    success_only = joint and cfg["replay"].get("actor_success_only", False)
     round_id = (meta["round"] if resume else meta["round"] + int(joint)) if meta else 0
     seed = t["seed"] + round_id
     rng = random.Random(seed)
     torch.manual_seed(seed)
     device = torch.device(t["device"])
     actor = Native(plan.replay.base, device, plan.replay)
-    plans, error = collect_base_plans(actor, plan.replay)
-    print("BASE_REPLAY plans", len(plans), "max_abs_error", error, flush=True)
+    # MC needs the pretrained vision backbone, but only ACT loss needs reference plans.
+    if joint:
+        episodes = plan.success_episodes() if success_only else plan.replay.episodes
+        total_steps = sum(len(ep.steps) for ep in plan.replay.episodes)
+        selected_steps = sum(len(ep.steps) for ep in episodes)
+        print(
+            f"BASE_REPLAY scope={'success_only' if success_only else 'all'} "
+            f"episodes={len(episodes)}/{len(plan.replay.episodes)} "
+            f"steps={selected_steps}/{total_steps} skipped_steps={total_steps - selected_steps}",
+            flush=True,
+        )
+        plans, error, checked = collect_base_plans(actor, episodes)
+        print(
+            f"BASE_REPLAY plans {len(plans)} max_abs_error {error if checked else 'n/a'} "
+            f"base_matched_episodes={checked}/{len(episodes)}",
+            flush=True,
+        )
+    else:
+        print("MC warmup: skipping Base ACT plan replay", flush=True)
     if meta and meta["stage"] == "joint":
         del actor
         actor = Native(source / "pretrained_model", device, plan.replay)
@@ -88,6 +107,9 @@ def optimize(plan, cfg, run, source, meta, resume):
     start = meta["step"] if resume else 0
     k = t["critic_steps_per_actor_step"]
     batches = plan.batches(rng, t["batch_size"], t["stage"] == "smoke")
+    actor_batches = None
+    if success_only:
+        actor_batches = plan.success_batches(rng, t["batch_size"])
     targets = plan.targets(t["gamma"])
     prefix = f"round_{round_id:03d}" if joint else "warmup"
     manifest = stage_manifest(plan, cfg, source, round_id)
@@ -103,11 +125,13 @@ def optimize(plan, cfg, run, source, meta, resume):
                 **update.critic_step(pairs, policy_target=joint, mc_returns=targets),
             )
             if joint and i % k == 0:
-                row.update(update.actor_step(pairs))
+                actor_pairs = pairs if actor_batches is None else next(actor_batches)
+                row.update(update.actor_step(actor_pairs))
+                row["actor_success_only"] = actor_batches is not None
             log.write(json.dumps(row, allow_nan=False) + "\n")
             window.append(row)
             done = i == plan.budget
-            if done or i % t["log_interval"] == 0:
+            if i == start + 1 or done or i % t["log_interval"] == 0:
                 progress(window, i, plan, k, time.monotonic() - stamp)
                 window.clear()
                 stamp = time.monotonic()
@@ -147,18 +171,24 @@ def run(cfg, dry_run=False):
         raise ValueError("Critic architecture differs from checkpoint")
     if resume:
         manifest = stage_manifest(plans[0], cfg, source, meta["round"])
-        if any(meta[key] != manifest[key] for key in ("settings", "budget", "replay", "sampling", "new")):
+        # Older recovery points always used the Critic batch for Actor updates.
+        previous_sampling = {"actor_success_only": False, **meta["sampling"]}
+        if previous_sampling != manifest["sampling"] or any(
+            meta[key] != manifest[key] for key in ("settings", "budget", "replay", "new")
+        ):
             raise ValueError("Resume requires identical training settings and replay")
-    checked = set()
-    for p in plans:
-        for ep in p.replay.episodes:
-            if ep.folder.resolve() in checked:
-                continue
-            p.replay.observation(ep.steps[0].current)
-            for row in ep.steps:
-                p.replay.observation(row.after)
-            checked.add(ep.folder.resolve())
     if dry_run:
+        # A full run may use the same episodes for both warmup and joint training.
+        unique = {}
+        for plan in plans:
+            for ep in plan.replay.episodes:
+                unique.setdefault(ep.folder.resolve(), (plan.replay, ep))
+        checks = EpisodeProgress("Checking observations", len(unique))
+        for replay, ep in unique.values():
+            replay.observation(ep.steps[0].current)
+            for row in ep.steps:
+                replay.observation(row.after)
+            checks.advance(len(ep.steps))
         return
     run_dir = output_dir(t["output_dir"], t["job_name"])
     print("RUN", run_dir, flush=True)
